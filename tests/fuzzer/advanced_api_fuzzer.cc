@@ -24,6 +24,7 @@
 
 #include "./fuzz_utils.h"
 #include "src/dec/webpi_dec.h"
+#include "src/dsp/cpu.h"
 #include "src/utils/rescaler_utils.h"
 #include "webp/decode.h"
 #include "webp/encode.h"
@@ -31,6 +32,8 @@
 #include "webp/types.h"
 
 namespace {
+
+const VP8CPUInfo default_VP8GetCPUInfo = fuzz_utils::VP8GetCPUInfo;
 
 void AdvancedApiTest(std::string_view blob, uint8_t factor_u8, int colorspace,
                      bool incremental,
@@ -616,3 +619,137 @@ TEST(AdvancedApi, TruncatedPalettedAlphaAtLastPixel) {
     WebPFreeDecBuffer(&config.output);
   }
 }
+
+namespace {
+
+// Rescales a virtual `src_width x src_height` image formed by repeating
+// `src_row` (`src_stride == 0`) under the requested SIMD `optimization_index`.
+// Reusing a single row lets the fuzzer reach extreme aspect/shrink ratios
+// without allocating a full 2D source buffer.
+std::vector<uint8_t> RunRescaler(int src_width, int src_height, int dst_width,
+                                 int dst_height, int num_channels,
+                                 const std::vector<uint8_t>& src_row,
+                                 uint32_t optimization_index,
+                                 bool* has_zero_expand_scale = nullptr) {
+  fuzz_utils::SetOptimization(default_VP8GetCPUInfo, optimization_index);
+  const uint64_t work_size = WebPRescalerWorkSize(
+      src_width, src_height, dst_width, dst_height, num_channels);
+  // Allocate as rescaler_accum_t so `work` meets the 64-bit alignment required
+  // when WebPRescalerInit selects the 64-bit accumulator path.
+  std::vector<rescaler_accum_t> work(
+      (work_size + sizeof(rescaler_accum_t) - 1) / sizeof(rescaler_accum_t));
+  std::vector<uint8_t> dst(
+      static_cast<size_t>(dst_width) * dst_height * num_channels, 0);
+  WebPRescaler rescaler;
+  if (!WebPRescalerInit(&rescaler, src_width, src_height, dst.data(), dst_width,
+                        dst_height, dst_width * num_channels, num_channels,
+                        reinterpret_cast<rescaler_t*>(work.data()))) {
+    return {};
+  }
+  if (has_zero_expand_scale != nullptr) {
+    // When y_expand is set and x_add == 1, WEBP_RESCALER_FRAC(1, 1) wraps
+    // (1ull << 32) to 0 in uint32_t, causing both C and SIMD to output zeros.
+    *has_zero_expand_scale = (rescaler.y_expand && rescaler.fy_scale == 0);
+  }
+  int y = 0;
+  while (y < src_height) {
+    y += WebPRescalerImport(&rescaler, src_height - y, src_row.data(),
+                            /*src_stride=*/0);
+    WebPRescalerExport(&rescaler);
+  }
+  EXPECT_TRUE(WebPRescalerInputDone(&rescaler));
+  EXPECT_TRUE(WebPRescalerOutputDone(&rescaler));
+  return dst;
+}
+
+// Fuzzes WebPRescaler shrink and expand paths for bit-exact C-vs-SIMD parity
+// and verifies output samples stay within [min - 1, max + 1] of the input
+// channel range (catching fixed-point accumulator overflow or wraparound).
+void RescalerTest(int src_width, int src_height, int dst_width, int dst_height,
+                  int num_channels, const std::vector<uint8_t>& row_pattern,
+                  uint32_t optimization_index) {
+  if (row_pattern.empty()) return;
+  // Cap output size (1 MiB) and total work (~16M sample ops) to avoid timeouts
+  // and OOMs while still covering large shrink ratios (e.g. 16383x800 -> 8x1).
+  const uint64_t dst_bytes =
+      static_cast<uint64_t>(dst_width) * dst_height * num_channels;
+  if (dst_bytes > (1u << 20)) return;
+  const uint64_t import_ops =
+      static_cast<uint64_t>(std::max(src_width, dst_width)) * src_height *
+      num_channels;
+  if (import_ops + dst_bytes > (16u << 20)) return;
+
+  // Tile the fuzzed pattern across one source row and record per-channel
+  // [min, max] bounds for the range invariant below.
+  std::vector<uint8_t> src_row(static_cast<size_t>(src_width) * num_channels);
+  for (size_t i = 0; i < src_row.size(); ++i) {
+    src_row[i] = row_pattern[i % row_pattern.size()];
+  }
+
+  uint8_t min_ch[4] = {255, 255, 255, 255};
+  uint8_t max_ch[4] = {0, 0, 0, 0};
+  for (int x = 0; x < src_width; ++x) {
+    for (int c = 0; c < num_channels; ++c) {
+      const uint8_t v = src_row[static_cast<size_t>(x) * num_channels + c];
+      min_ch[c] = std::min(min_ch[c], v);
+      max_ch[c] = std::max(max_ch[c], v);
+    }
+  }
+
+  // Compare pure C (optimization_index == 0) against the fuzzed SIMD tier,
+  // then restore default CPU dispatch so other tests are unaffected.
+  bool has_zero_expand_scale = false;
+  const std::vector<uint8_t> dst_c =
+      RunRescaler(src_width, src_height, dst_width, dst_height, num_channels,
+                  src_row, /*optimization_index=*/0, &has_zero_expand_scale);
+  const std::vector<uint8_t> dst_simd =
+      RunRescaler(src_width, src_height, dst_width, dst_height, num_channels,
+                  src_row, optimization_index);
+  fuzz_utils::SetOptimization(default_VP8GetCPUInfo,
+                              fuzz_utils::kMaxOptimizationIndex);
+
+  ASSERT_FALSE(dst_c.empty());
+  EXPECT_EQ(dst_simd, dst_c);
+
+  // Skip the value-range check when fy_scale wrapped to 0 (all-zero output).
+  if (!has_zero_expand_scale) {
+    for (int y = 0; y < dst_height; ++y) {
+      for (int x = 0; x < dst_width; ++x) {
+        for (int c = 0; c < num_channels; ++c) {
+          const uint8_t v =
+              dst_simd[(static_cast<size_t>(y) * dst_width + x) * num_channels +
+                       c];
+          const int lo = std::max(0, static_cast<int>(min_ch[c]) - 1);
+          const int hi = std::min(255, static_cast<int>(max_ch[c]) + 1);
+          EXPECT_GE(v, lo);
+          EXPECT_LE(v, hi);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// Mix small dimensions (1..64) with full WEBP_MAX_DIMENSION ranges so the
+// fuzzer hits both short SIMD tails and large 32-bit/64-bit accumulator paths.
+FUZZ_TEST(AdvancedApi, RescalerTest)
+    .WithDomains(
+        /*src_width=*/fuzztest::OneOf(fuzztest::InRange(1, 64),
+                                      fuzztest::InRange(1, WEBP_MAX_DIMENSION)),
+        /*src_height=*/
+        fuzztest::OneOf(fuzztest::InRange(1, 64),
+                        fuzztest::InRange(1, WEBP_MAX_DIMENSION)),
+        /*dst_width=*/
+        fuzztest::OneOf(fuzztest::InRange(1, 64),
+                        fuzztest::InRange(1, WEBP_MAX_DIMENSION)),
+        /*dst_height=*/
+        fuzztest::OneOf(fuzztest::InRange(1, 64),
+                        fuzztest::InRange(1, WEBP_MAX_DIMENSION)),
+        /*num_channels=*/fuzztest::ElementOf<int>({1, 4}),
+        /*row_pattern=*/
+        fuzztest::VectorOf(fuzztest::Arbitrary<uint8_t>())
+            .WithMinSize(1)
+            .WithMaxSize(32),
+        /*optimization_index=*/
+        fuzztest::InRange<uint32_t>(1, fuzz_utils::kMaxOptimizationIndex));
