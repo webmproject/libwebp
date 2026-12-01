@@ -33,7 +33,9 @@
 
 namespace {
 
+#if !defined(WEBP_REDUCE_SIZE)
 const VP8CPUInfo default_VP8GetCPUInfo = fuzz_utils::VP8GetCPUInfo;
+#endif
 
 void AdvancedApiTest(std::string_view blob, uint8_t factor_u8, int colorspace,
                      bool incremental,
@@ -620,6 +622,8 @@ TEST(AdvancedApi, TruncatedPalettedAlphaAtLastPixel) {
   }
 }
 
+#if !defined(WEBP_REDUCE_SIZE)
+
 namespace {
 
 // Rescales a virtual `src_width x src_height` image formed by repeating
@@ -753,3 +757,5 @@ FUZZ_TEST(AdvancedApi, RescalerTest)
             .WithMaxSize(32),
         /*optimization_index=*/
         fuzztest::InRange<uint32_t>(1, fuzz_utils::kMaxOptimizationIndex));
+
+#endif  // !defined(WEBP_REDUCE_SIZE)
