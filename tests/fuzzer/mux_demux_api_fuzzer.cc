@@ -115,15 +115,28 @@ void MuxDemuxApiTest(std::string_view data_in, bool use_mux_api,
       if (!demux) return;
     }
 
-    WebPChunkIterator chunk_iter;
-    if (WebPDemuxGetChunk(demux, "EXIF", 1, &chunk_iter)) {
-      (void)WebPDemuxNextChunk(&chunk_iter);
+    for (const char* fourcc : {"EXIF", "ICCP", "XMP "}) {
+      WebPChunkIterator chunk_iter;
+      if (WebPDemuxGetChunk(demux, fourcc, 1, &chunk_iter)) {
+        for (int i = 1; i < fuzz_utils::kFuzzFrameLimit; ++i) {
+          if (!WebPDemuxNextChunk(&chunk_iter)) break;
+        }
+        (void)WebPDemuxPrevChunk(&chunk_iter);
+      } else {
+        EXPECT_EQ(WebPDemuxNextChunk(&chunk_iter), 0);
+        EXPECT_EQ(WebPDemuxPrevChunk(&chunk_iter), 0);
+      }
+      WebPDemuxReleaseChunkIterator(&chunk_iter);
+      if (WebPDemuxGetChunk(demux, fourcc, 0, &chunk_iter)) {  // 0 == last
+        for (int i = 1; i < fuzz_utils::kFuzzFrameLimit; ++i) {
+          if (!WebPDemuxPrevChunk(&chunk_iter)) break;
+        }
+      } else {
+        EXPECT_EQ(WebPDemuxPrevChunk(&chunk_iter), 0);
+        EXPECT_EQ(WebPDemuxNextChunk(&chunk_iter), 0);
+      }
+      WebPDemuxReleaseChunkIterator(&chunk_iter);
     }
-    WebPDemuxReleaseChunkIterator(&chunk_iter);
-    if (WebPDemuxGetChunk(demux, "ICCP", 0, &chunk_iter)) {  // 0 == last
-      (void)WebPDemuxPrevChunk(&chunk_iter);
-    }
-    WebPDemuxReleaseChunkIterator(&chunk_iter);
     // Skips FUZZ because the Demux API has no concept of (un)known chunks.
 
     WebPIterator iter;
@@ -131,6 +144,9 @@ void MuxDemuxApiTest(std::string_view data_in, bool use_mux_api,
       for (int i = 1; i < fuzz_utils::kFuzzFrameLimit; i++) {
         if (!WebPDemuxNextFrame(&iter)) break;
       }
+    } else {
+      EXPECT_EQ(WebPDemuxNextFrame(&iter), 0);
+      EXPECT_EQ(WebPDemuxPrevFrame(&iter), 0);
     }
 
     WebPDemuxReleaseIterator(&iter);
