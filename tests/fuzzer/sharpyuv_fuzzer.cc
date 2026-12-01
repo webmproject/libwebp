@@ -96,6 +96,56 @@ void ExpectNoWraparound(const std::vector<uint8_t>& ref,
   }
 }
 
+void MaybeReplicate2x2(int width, int height, bool replicate_2x2,
+                       std::vector<uint16_t>& r_buf,
+                       std::vector<uint16_t>& g_buf,
+                       std::vector<uint16_t>& b_buf) {
+  if (!replicate_2x2) return;
+  // Replicating 2x2 blocks preserves high-contrast chroma across subsampling.
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const size_t src_idx = static_cast<size_t>(y & ~1) * width + (x & ~1);
+      const size_t dst_idx = static_cast<size_t>(y) * width + x;
+      r_buf[dst_idx] = r_buf[src_idx];
+      g_buf[dst_idx] = g_buf[src_idx];
+      b_buf[dst_idx] = b_buf[src_idx];
+    }
+  }
+}
+
+SharpYuvConversionMatrix GetConversionMatrix(SharpYuvMatrixType matrix_type,
+                                             int yuv_bit_depth) {
+  if (yuv_bit_depth == 8) {
+    const SharpYuvConversionMatrix* const matrix =
+        SharpYuvGetConversionMatrix(matrix_type);
+    if (matrix != nullptr) return *matrix;
+  }
+  SharpYuvColorSpace color_space = {0.2990f, 0.1140f, yuv_bit_depth,
+                                    kSharpYuvRangeLimited};
+  switch (matrix_type) {
+    case kSharpYuvMatrixRec601Limited:
+      color_space = {0.2990f, 0.1140f, yuv_bit_depth, kSharpYuvRangeLimited};
+      break;
+    case kSharpYuvMatrixRec601Full:
+      color_space = {0.2990f, 0.1140f, yuv_bit_depth, kSharpYuvRangeFull};
+      break;
+    case kSharpYuvMatrixRec709Limited:
+      color_space = {0.2126f, 0.0722f, yuv_bit_depth, kSharpYuvRangeLimited};
+      break;
+    case kSharpYuvMatrixRec709Full:
+      color_space = {0.2126f, 0.0722f, yuv_bit_depth, kSharpYuvRangeFull};
+      break;
+    case kSharpYuvMatrixWebp:
+    case kSharpYuvMatrixNum:
+      // kSharpYuvMatrixWebp is 8-bit only (handled above when
+      // yuv_bit_depth == 8); fall back to Rec601 limited for > 8-bit YUV.
+      break;
+  }
+  SharpYuvConversionMatrix matrix;
+  SharpYuvComputeConversionMatrix(&color_space, &matrix);
+  return matrix;
+}
+
 void SharpYuvConvertFuzz(int width, int height, int rgb_bit_depth,
                          int yuv_bit_depth,
                          const std::vector<uint16_t>& r_samples,
@@ -111,30 +161,18 @@ void SharpYuvConvertFuzz(int width, int height, int rgb_bit_depth,
   std::vector<uint16_t> r_buf = r_samples;
   std::vector<uint16_t> g_buf = g_samples;
   std::vector<uint16_t> b_buf = b_samples;
-  if (replicate_2x2) {
-    // Replicating 2x2 blocks preserves high-contrast chroma across subsampling.
-    for (int y = 0; y < height; ++y) {
-      for (int x = 0; x < width; ++x) {
-        const size_t src_idx = static_cast<size_t>(y & ~1) * width + (x & ~1);
-        const size_t dst_idx = static_cast<size_t>(y) * width + x;
-        r_buf[dst_idx] = r_samples[src_idx];
-        g_buf[dst_idx] = g_samples[src_idx];
-        b_buf[dst_idx] = b_samples[src_idx];
-      }
-    }
-  }
+  MaybeReplicate2x2(width, height, replicate_2x2, r_buf, g_buf, b_buf);
 
   const SharpYuvMatrixType matrix_type =
       static_cast<SharpYuvMatrixType>(matrix_type_int);
   const SharpYuvTransferFunctionType transfer_type =
       static_cast<SharpYuvTransferFunctionType>(transfer_type_int);
 
-  const SharpYuvConversionMatrix* matrix =
-      SharpYuvGetConversionMatrix(matrix_type);
-  ASSERT_NE(matrix, nullptr);
+  const SharpYuvConversionMatrix matrix =
+      GetConversionMatrix(matrix_type, yuv_bit_depth);
 
   SharpYuvOptions options;
-  ASSERT_TRUE(SharpYuvOptionsInit(matrix, &options));
+  ASSERT_TRUE(SharpYuvOptionsInit(&matrix, &options));
   options.transfer_type = transfer_type;
 
   std::vector<uint8_t> y_dst, u_dst, v_dst;
@@ -158,28 +196,30 @@ void SharpYuvConvertFuzz(int width, int height, int rgb_bit_depth,
 // int16_t) and its upscaled 12-bit or 16-bit equivalent (14-bit internal
 // precision), verifying that high-bit-depth intermediates do not wrap around
 // int16_t (even when C and SIMD implementations agree on the wrapped value).
-void SharpYuvBitDepthConsistencyFuzz(int width, int height,
-                                     int high_rgb_bit_depth, int yuv_bit_depth,
-                                     const std::vector<uint16_t>& r10,
-                                     const std::vector<uint16_t>& g10,
-                                     const std::vector<uint16_t>& b10,
-                                     int matrix_type_int, int transfer_type_int,
-                                     uint32_t optimization_index) {
+void SharpYuvBitDepthConsistencyFuzz(
+    int width, int height, int high_rgb_bit_depth, int yuv_bit_depth,
+    const std::vector<uint16_t>& r10, const std::vector<uint16_t>& g10,
+    const std::vector<uint16_t>& b10, bool replicate_2x2, int matrix_type_int,
+    int transfer_type_int, uint32_t optimization_index) {
   const size_t num_pixels = static_cast<size_t>(width) * height;
   ASSERT_LE(num_pixels, r10.size());
   ASSERT_LE(num_pixels, g10.size());
   ASSERT_LE(num_pixels, b10.size());
 
+  std::vector<uint16_t> r10_buf = r10;
+  std::vector<uint16_t> g10_buf = g10;
+  std::vector<uint16_t> b10_buf = b10;
+  MaybeReplicate2x2(width, height, replicate_2x2, r10_buf, g10_buf, b10_buf);
+
   const SharpYuvMatrixType matrix_type =
       static_cast<SharpYuvMatrixType>(matrix_type_int);
   const SharpYuvTransferFunctionType transfer_type =
       static_cast<SharpYuvTransferFunctionType>(transfer_type_int);
-  const SharpYuvConversionMatrix* matrix =
-      SharpYuvGetConversionMatrix(matrix_type);
-  ASSERT_NE(matrix, nullptr);
+  const SharpYuvConversionMatrix matrix =
+      GetConversionMatrix(matrix_type, yuv_bit_depth);
 
   SharpYuvOptions options;
-  ASSERT_TRUE(SharpYuvOptionsInit(matrix, &options));
+  ASSERT_TRUE(SharpYuvOptionsInit(&matrix, &options));
   options.transfer_type = transfer_type;
 
   std::vector<uint16_t> r_hi(num_pixels), g_hi(num_pixels), b_hi(num_pixels);
@@ -190,14 +230,15 @@ void SharpYuvBitDepthConsistencyFuzz(int width, int height,
     return static_cast<uint16_t>((v << 6) | (v >> 4));
   };
   for (size_t i = 0; i < num_pixels; ++i) {
-    r_hi[i] = scale_from_10(r10[i]);
-    g_hi[i] = scale_from_10(g10[i]);
-    b_hi[i] = scale_from_10(b10[i]);
+    r_hi[i] = scale_from_10(r10_buf[i]);
+    g_hi[i] = scale_from_10(g10_buf[i]);
+    b_hi[i] = scale_from_10(b10_buf[i]);
   }
 
   std::vector<uint8_t> y10, u10, v10;
-  ConvertSharpYuv(width, height, /*rgb_bit_depth=*/10, yuv_bit_depth, r10, g10,
-                  b10, options, /*optimization_index=*/0, y10, u10, v10);
+  ConvertSharpYuv(width, height, /*rgb_bit_depth=*/10, yuv_bit_depth, r10_buf,
+                  g10_buf, b10_buf, options, /*optimization_index=*/0, y10, u10,
+                  v10);
 
   std::vector<uint8_t> y_hi, u_hi, v_hi;
   ConvertSharpYuv(width, height, high_rgb_bit_depth, yuv_bit_depth, r_hi, g_hi,
@@ -230,6 +271,13 @@ auto AnyTransferFunction() {
   });
 }
 
+auto MatrixTypeDomain(int yuv_bit_depth) {
+  const int min_matrix =
+      (yuv_bit_depth == 8) ? 0 : static_cast<int>(kSharpYuvMatrixRec601Limited);
+  return fuzztest::InRange(min_matrix,
+                           static_cast<int>(kSharpYuvMatrixNum) - 1);
+}
+
 auto SharpYuvDomain() {
   return fuzztest::FlatMap(
       [](int w, int h, int rgb_bd, int yuv_bd) {
@@ -246,8 +294,7 @@ auto SharpYuvDomain() {
             fuzztest::Just(yuv_bd), fuzztest::VectorOf(sample).WithSize(n),
             fuzztest::VectorOf(sample).WithSize(n),
             fuzztest::VectorOf(sample).WithSize(n), fuzztest::Arbitrary<bool>(),
-            fuzztest::InRange(0, static_cast<int>(kSharpYuvMatrixNum) - 1),
-            AnyTransferFunction(),
+            MatrixTypeDomain(yuv_bd), AnyTransferFunction(),
             fuzztest::InRange<uint32_t>(0, fuzz_utils::kMaxOptimizationIndex));
       },
       /*width=*/fuzztest::InRange(1, 128),
@@ -268,7 +315,7 @@ auto SharpYuvBitDepthConsistencyDomain() {
             fuzztest::Just(yuv_bd), fuzztest::VectorOf(sample10).WithSize(n),
             fuzztest::VectorOf(sample10).WithSize(n),
             fuzztest::VectorOf(sample10).WithSize(n),
-            fuzztest::InRange(0, static_cast<int>(kSharpYuvMatrixNum) - 1),
+            fuzztest::Arbitrary<bool>(), MatrixTypeDomain(yuv_bd),
             AnyTransferFunction(),
             fuzztest::InRange<uint32_t>(0, fuzz_utils::kMaxOptimizationIndex));
       },
@@ -287,8 +334,8 @@ void SharpYuvConvertFuzzWrapped(
 
 void SharpYuvBitDepthConsistencyFuzzWrapped(
     const std::tuple<int, int, int, int, std::vector<uint16_t>,
-                     std::vector<uint16_t>, std::vector<uint16_t>, int, int,
-                     uint32_t>& args) {
+                     std::vector<uint16_t>, std::vector<uint16_t>, bool, int,
+                     int, uint32_t>& args) {
   std::apply(SharpYuvBitDepthConsistencyFuzz, args);
 }
 
