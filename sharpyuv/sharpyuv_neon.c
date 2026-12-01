@@ -65,8 +65,7 @@ static void SharpYuvUpdateRGB_NEON(const int16_t* ref, const int16_t* src,
   }
   for (; i < len; ++i) {
     const int diff_uv = ref[i] - src[i];
-    const int sum = (int)dst[i] + diff_uv;
-    dst[i] = (int16_t)(sum < -32768 ? -32768 : (sum > 32767 ? 32767 : sum));
+    dst[i] = SharpYuvClipS16((int)dst[i] + diff_uv);
   }
 }
 
@@ -165,12 +164,6 @@ static void SharpYuvFilterRow_NEON(const int16_t* A, const int16_t* B, int len,
 //------------------------------------------------------------------------------
 // Final W/RGB -> YUV reconstruction, fits (tightly) in int64_t precision.
 
-// {v0,v1,v2,v3} -> {v0,v0,v1,v1,v2,v2,v3,v3}
-static WEBP_INLINE int16x8_t DupEach_NEON(int16x4_t v) {
-  const int16x4x2_t zipped = vzip_s16(v, v);
-  return vcombine_s16(zipped.val[0], zipped.val[1]);
-}
-
 // Returns round((R*coeffs[0] + G*coeffs[1] + B*coeffs[2] + bias) >> shift)
 // for 4 lanes (exact 64-bit precision)
 static WEBP_INLINE int32x4_t Convert4_NEON(int32x4_t R, int32x4_t G,
@@ -197,39 +190,65 @@ static void SharpYuvConvertRowY_NEON(const uint16_t* best_y,
                                      int yuv_bit_depth, void* y_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
-  const int64x2_t bias = vdupq_n_s64((int64_t)coeffs[3] + rounder);
-  const int64x2_t neg_shift = vdupq_n_s64(-(int64_t)shift);
+  const int64_t c_sum =
+      (int64_t)coeffs[0] + (int64_t)coeffs[1] + (int64_t)coeffs[2];
   const int yuv_max = (1 << yuv_bit_depth) - 1;
   const size_t uv_w_size = (size_t)uv_w;
   int i = 0;
-  for (; i <= width - 8; i += 8) {
-    const size_t off = (size_t)(i >> 1);
-    const int16x8_t W = vreinterpretq_s16_u16(vld1q_u16(best_y + i));
-    const int16x4_t Ro = vld1_s16(best_uv + off + 0 * uv_w_size);
-    const int16x4_t Go = vld1_s16(best_uv + off + 1 * uv_w_size);
-    const int16x4_t Bo = vld1_s16(best_uv + off + 2 * uv_w_size);
-    const int16x8_t Rdup = DupEach_NEON(Ro);
-    const int16x8_t Gdup = DupEach_NEON(Go);
-    const int16x8_t Bdup = DupEach_NEON(Bo);
-    const int32x4_t R_lo = vaddl_s16(vget_low_s16(Rdup), vget_low_s16(W));
-    const int32x4_t R_hi = vaddl_s16(vget_high_s16(Rdup), vget_high_s16(W));
-    const int32x4_t G_lo = vaddl_s16(vget_low_s16(Gdup), vget_low_s16(W));
-    const int32x4_t G_hi = vaddl_s16(vget_high_s16(Gdup), vget_high_s16(W));
-    const int32x4_t B_lo = vaddl_s16(vget_low_s16(Bdup), vget_low_s16(W));
-    const int32x4_t B_hi = vaddl_s16(vget_high_s16(Bdup), vget_high_s16(W));
-    const int32x4_t y_lo =
-        Convert4_NEON(R_lo, G_lo, B_lo, coeffs, bias, neg_shift);
-    const int32x4_t y_hi =
-        Convert4_NEON(R_hi, G_hi, B_hi, coeffs, bias, neg_shift);
-    const int16x8_t y16 = vcombine_s16(vqmovn_s32(y_lo), vqmovn_s32(y_hi));
+  // Factor out W using exact int64 linearity:
+  //   c0*(Ro+W) + c1*(Go+W) + c2*(Bo+W) + bias
+  //     == (c0*Ro + c1*Go + c2*Bo + bias) + (c0 + c1 + c2)*W
+  // Guard against custom matrices whose coeff sum overflows int32 for
+  // vmlal_s32.
+  if (c_sum >= INT32_MIN && c_sum <= INT32_MAX) {
+    const int64x2_t bias = vdupq_n_s64((int64_t)coeffs[3] + rounder);
+    const int64x2_t neg_shift = vdupq_n_s64(-(int64_t)shift);
+    const int32x2_t c0 = vdup_n_s32(coeffs[0]);
+    const int32x2_t c1 = vdup_n_s32(coeffs[1]);
+    const int32x2_t c2 = vdup_n_s32(coeffs[2]);
+    const int32x2_t csum = vdup_n_s32((int32_t)c_sum);
+    const int16x8_t zero = vdupq_n_s16(0);
+    const int16x8_t maxv = vdupq_n_s16((int16_t)yuv_max);
+    for (; i <= width - 8; i += 8) {
+      const size_t off = (size_t)(i >> 1);
+      const uint16x8_t W = vld1q_u16(best_y + i);
+      const int32x4_t Ro = vmovl_s16(vld1_s16(best_uv + off + 0 * uv_w_size));
+      const int32x4_t Go = vmovl_s16(vld1_s16(best_uv + off + 1 * uv_w_size));
+      const int32x4_t Bo = vmovl_s16(vld1_s16(best_uv + off + 2 * uv_w_size));
+      const int64x2_t uv01 =
+          vmlal_s32(vmlal_s32(vmlal_s32(bias, vget_low_s32(Ro), c0),
+                              vget_low_s32(Go), c1),
+                    vget_low_s32(Bo), c2);
+      const int64x2_t uv23 =
+          vmlal_s32(vmlal_s32(vmlal_s32(bias, vget_high_s32(Ro), c0),
+                              vget_high_s32(Go), c1),
+                    vget_high_s32(Bo), c2);
+      const int32x4_t W_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(W)));
+      const int32x4_t W_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(W)));
+      const int64x1_t u0 = vget_low_s64(uv01);
+      const int64x1_t u1 = vget_high_s64(uv01);
+      const int64x1_t u2 = vget_low_s64(uv23);
+      const int64x1_t u3 = vget_high_s64(uv23);
+      const int64x2_t acc0 = vshlq_s64(
+          vmlal_s32(vcombine_s64(u0, u0), vget_low_s32(W_lo), csum), neg_shift);
+      const int64x2_t acc1 =
+          vshlq_s64(vmlal_s32(vcombine_s64(u1, u1), vget_high_s32(W_lo), csum),
+                    neg_shift);
+      const int64x2_t acc2 = vshlq_s64(
+          vmlal_s32(vcombine_s64(u2, u2), vget_low_s32(W_hi), csum), neg_shift);
+      const int64x2_t acc3 =
+          vshlq_s64(vmlal_s32(vcombine_s64(u3, u3), vget_high_s32(W_hi), csum),
+                    neg_shift);
+      const int32x4_t y_lo = vcombine_s32(vmovn_s64(acc0), vmovn_s64(acc1));
+      const int32x4_t y_hi = vcombine_s32(vmovn_s64(acc2), vmovn_s64(acc3));
+      const int16x8_t y16 = vcombine_s16(vqmovn_s32(y_lo), vqmovn_s32(y_hi));
 
-    if (yuv_bit_depth <= 8) {
-      vst1_u8((uint8_t*)y_out + i, vqmovun_s16(y16));
-    } else {
-      const int16x8_t zero = vdupq_n_s16(0);
-      const int16x8_t maxv = vdupq_n_s16((int16_t)yuv_max);
-      const int16x8_t clamped = vmaxq_s16(vminq_s16(y16, maxv), zero);
-      vst1q_u16((uint16_t*)y_out + i, vreinterpretq_u16_s16(clamped));
+      if (yuv_bit_depth <= 8) {
+        vst1_u8((uint8_t*)y_out + i, vqmovun_s16(y16));
+      } else {
+        const int16x8_t clamped = vmaxq_s16(vminq_s16(y16, maxv), zero);
+        vst1q_u16((uint16_t*)y_out + i, vreinterpretq_u16_s16(clamped));
+      }
     }
   }
   for (; i < width; ++i) {

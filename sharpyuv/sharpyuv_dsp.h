@@ -27,6 +27,11 @@ static WEBP_INLINE uint16_t SharpYuvClip16(int v, int max) {
   return (v < 0) ? 0 : (v > max) ? (uint16_t)max : (uint16_t)v;
 }
 
+// Clamps v to [-32768, 32767].
+static WEBP_INLINE int16_t SharpYuvClipS16(int v) {
+  return (int16_t)((v < -32768) ? -32768 : (v > 32767) ? 32767 : v);
+}
+
 // (13933*r + 46871*g + 4732*b + 32768) >> 16, in exact int64 precision:
 // r/g/b are usually <= 65536 (the sRGB-linear range), but some transfer
 // functions' EOTF (e.g. Smpte428) can push them to ~71501, and even the

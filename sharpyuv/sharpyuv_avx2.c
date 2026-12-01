@@ -45,15 +45,6 @@ static WEBP_INLINE void WidenLoHi16To32_AVX2(__m128i v, __m128i* lo,
   *hi = _mm_cvtepi16_epi32(_mm_srli_si128(v, 8));
 }
 
-// Widens 4x int16 lanes into duplicated low/high 4x32 halves and adds w_lo/hi.
-static WEBP_INLINE void WidenDupAdd16To32_AVX2(__m128i v, __m128i w_lo,
-                                               __m128i w_hi, __m128i* lo,
-                                               __m128i* hi) {
-  const __m128i v32 = _mm_cvtepi16_epi32(v);
-  *lo = _mm_add_epi32(_mm_unpacklo_epi32(v32, v32), w_lo);
-  *hi = _mm_add_epi32(_mm_unpackhi_epi32(v32, v32), w_hi);
-}
-
 // e0 = (9*a0+3*a1+3*b0+b1+8)>>4, e1 symmetric. SUFFIX is epi16 or epi32.
 #define SHARP_FILTER933_AVX2(SUFFIX, a0, a1, b0, b1, kCst8, e0_out, e1_out) \
   do {                                                                      \
@@ -121,8 +112,7 @@ static void SharpYuvUpdateRGB_AVX2(const int16_t* ref, const int16_t* src,
   }
   for (; i < len; ++i) {
     const int diff_uv = ref[i] - src[i];
-    const int sum = (int)dst[i] + diff_uv;
-    dst[i] = (int16_t)(sum < -32768 ? -32768 : (sum > 32767 ? 32767 : sum));
+    dst[i] = SharpYuvClipS16((int)dst[i] + diff_uv);
   }
 }
 
@@ -174,7 +164,7 @@ static void SharpYuvFilterRow32_AVX2(const int16_t* A, const int16_t* B,
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m256i kCst8 = _mm256_set1_epi32(8);
-  const __m128i max = _mm_set1_epi16(max_y);
+  const __m256i max = _mm256_set1_epi16(max_y);
   for (i = 0; i + 8 <= len; i += 8) {
     const __m256i a0 = _mm256_cvtepi16_epi32(LOAD_128(A + i + 0));
     const __m256i a1 = _mm256_cvtepi16_epi32(LOAD_128(A + i + 1));
@@ -182,23 +172,13 @@ static void SharpYuvFilterRow32_AVX2(const int16_t* A, const int16_t* B,
     const __m256i b1 = _mm256_cvtepi16_epi32(LOAD_128(B + i + 1));
     __m256i e0, e1;
     SHARP_FILTER933_AVX2(epi32, a0, a1, b0, b1, kCst8, e0, e1);
-    // Split into 128-bit halves and interleave/pack each independently (pure
-    // SSE-style ops): avoids AVX2's cross-128-lane pack/unpack pitfalls.
     {
-      const __m128i e0_lo = _mm256_castsi256_si128(e0);
-      const __m128i e0_hi = _mm256_extracti128_si256(e0, 1);
-      const __m128i e1_lo = _mm256_castsi256_si128(e1);
-      const __m128i e1_hi = _mm256_extracti128_si256(e1, 1);
-      const __m128i out_lo = _mm_packs_epi32(_mm_unpacklo_epi32(e0_lo, e1_lo),
-                                             _mm_unpackhi_epi32(e0_lo, e1_lo));
-      const __m128i out_hi = _mm_packs_epi32(_mm_unpacklo_epi32(e0_hi, e1_hi),
-                                             _mm_unpackhi_epi32(e0_hi, e1_hi));
-      const __m128i g_lo = LOAD_128(best_y + 2 * i + 0);
-      const __m128i g_hi = LOAD_128(best_y + 2 * i + 8);
-      STORE_128(out + 2 * i + 0,
-                Clip16_128_AVX2(_mm_adds_epi16(g_lo, out_lo), max));
-      STORE_128(out + 2 * i + 8,
-                Clip16_128_AVX2(_mm_adds_epi16(g_hi, out_hi), max));
+      // unpacklo/hi and packs all operate in-lane, so the 16 packed int16
+      // outputs are already in sequential order without a cross-lane permute.
+      const __m256i out16 = _mm256_packs_epi32(_mm256_unpacklo_epi32(e0, e1),
+                                               _mm256_unpackhi_epi32(e0, e1));
+      const __m256i g = LOAD_256(best_y + 2 * i);
+      STORE_256(out + 2 * i, Clip16_AVX2(_mm256_adds_epi16(g, out16), max));
     }
   }
   for (; i < len; ++i) {
@@ -281,31 +261,52 @@ static void SharpYuvConvertRowY_AVX2(const uint16_t* best_y,
                                      int yuv_bit_depth, void* y_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
-  const __m256i bias = _mm256_set1_epi64x(coeffs[3] + rounder);
+  const int64_t c_sum =
+      (int64_t)coeffs[0] + (int64_t)coeffs[1] + (int64_t)coeffs[2];
   const int yuv_max = (1 << yuv_bit_depth) - 1;
   const size_t uv_w_size = (size_t)uv_w;
   int i = 0;
-  for (; i <= width - 8; i += 8) {
-    const size_t off = (size_t)(i >> 1);
-    const __m128i W = LOAD_128(best_y + i);
-    const __m128i Ro = LOAD_64(best_uv + off + 0 * uv_w_size);
-    const __m128i Go = LOAD_64(best_uv + off + 1 * uv_w_size);
-    const __m128i Bo = LOAD_64(best_uv + off + 2 * uv_w_size);
-    __m128i W_lo, W_hi, R_lo, R_hi, G_lo, G_hi, B_lo, B_hi;
-    WidenLoHi16To32_AVX2(W, &W_lo, &W_hi);
-    WidenDupAdd16To32_AVX2(Ro, W_lo, W_hi, &R_lo, &R_hi);
-    WidenDupAdd16To32_AVX2(Go, W_lo, W_hi, &G_lo, &G_hi);
-    WidenDupAdd16To32_AVX2(Bo, W_lo, W_hi, &B_lo, &B_hi);
-    {
-      const __m128i y_lo = Convert4_AVX2(R_lo, G_lo, B_lo, coeffs, bias, shift);
-      const __m128i y_hi = Convert4_AVX2(R_hi, G_hi, B_hi, coeffs, bias, shift);
-      const __m128i y16 = _mm_packs_epi32(y_lo, y_hi);  // saturating:
-                                                        // matches
+  // Factor out W using exact int64 linearity:
+  //   c0*(Ro+W) + c1*(Go+W) + c2*(Bo+W) + bias
+  //     == (c0*Ro + c1*Go + c2*Bo + bias) + (c0 + c1 + c2)*W
+  // Guard against custom matrices whose coeff sum overflows int32 for
+  // _mm256_mul_epi32.
+  if (c_sum >= INT32_MIN && c_sum <= INT32_MAX) {
+    const __m256i bias = _mm256_set1_epi64x(coeffs[3] + rounder);
+    const __m256i c0 = _mm256_set1_epi64x(coeffs[0]);
+    const __m256i c1 = _mm256_set1_epi64x(coeffs[1]);
+    const __m256i c2 = _mm256_set1_epi64x(coeffs[2]);
+    const __m256i csum = _mm256_set1_epi64x(c_sum);
+    const __m128i maxv = _mm_set1_epi16((int16_t)yuv_max);
+    for (; i <= width - 8; i += 8) {
+      const size_t off = (size_t)(i >> 1);
+      const __m128i W = LOAD_128(best_y + i);
+      const __m256i Ro =
+          _mm256_cvtepi16_epi64(LOAD_64(best_uv + off + 0 * uv_w_size));
+      const __m256i Go =
+          _mm256_cvtepi16_epi64(LOAD_64(best_uv + off + 1 * uv_w_size));
+      const __m256i Bo =
+          _mm256_cvtepi16_epi64(LOAD_64(best_uv + off + 2 * uv_w_size));
+      const __m256i uv = _mm256_add_epi64(
+          _mm256_add_epi64(bias, _mm256_mul_epi32(Ro, c0)),
+          _mm256_add_epi64(_mm256_mul_epi32(Go, c1), _mm256_mul_epi32(Bo, c2)));
+      const __m256i uv_lo =
+          _mm256_permute4x64_epi64(uv, _MM_SHUFFLE(1, 1, 0, 0));
+      const __m256i uv_hi =
+          _mm256_permute4x64_epi64(uv, _MM_SHUFFLE(3, 3, 2, 2));
+      const __m256i W_lo = _mm256_cvtepu16_epi64(W);
+      const __m256i W_hi = _mm256_cvtepu16_epi64(_mm_srli_si128(W, 8));
+      const __m256i acc_lo =
+          _mm256_add_epi64(uv_lo, _mm256_mul_epi32(W_lo, csum));
+      const __m256i acc_hi =
+          _mm256_add_epi64(uv_hi, _mm256_mul_epi32(W_hi, csum));
+      const __m128i y_lo = Narrow64To32_AVX2(Sra64_AVX2(acc_lo, shift));
+      const __m128i y_hi = Narrow64To32_AVX2(Sra64_AVX2(acc_hi, shift));
+      const __m128i y16 = _mm_packs_epi32(y_lo, y_hi);  // saturating: matches
                                                         // clip()/clip_8b().
       if (yuv_bit_depth <= 8) {
         STORE_64((uint8_t*)y_out + i, _mm_packus_epi16(y16, y16));
       } else {
-        const __m128i maxv = _mm_set1_epi16((int16_t)yuv_max);
         STORE_128((uint16_t*)y_out + i, Clip16_128_AVX2(y16, maxv));
       }
     }

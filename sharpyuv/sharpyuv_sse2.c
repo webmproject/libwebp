@@ -72,8 +72,7 @@ static void SharpYuvUpdateRGB_SSE2(const int16_t* ref, const int16_t* src,
   }
   for (; i < len; ++i) {
     const int diff_uv = ref[i] - src[i];
-    const int sum = (int)dst[i] + diff_uv;
-    dst[i] = (int16_t)(sum < -32768 ? -32768 : (sum > 32767 ? 32767 : sum));
+    dst[i] = SharpYuvClipS16((int)dst[i] + diff_uv);
   }
 }
 
