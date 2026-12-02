@@ -74,8 +74,8 @@ WEBP_NODISCARD int WebPRescalerInit(WebPRescaler* const rescaler, int src_width,
 
 // If either 'scaled_width' or 'scaled_height' (but not both) is 0 the value
 // will be calculated preserving the aspect ratio, otherwise the values are
-// left unmodified. Returns true on success, false if either value is 0 after
-// performing the scaling calculation.
+// left unmodified. Returns true on success, false on invalid or overflowing
+// dimensions (leaving '*scaled_width' and '*scaled_height' unmodified).
 WEBP_NODISCARD int WebPRescalerGetScaledDimensions(int src_width,
                                                    int src_height,
                                                    int* const scaled_width,

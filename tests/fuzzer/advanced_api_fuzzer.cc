@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -626,6 +627,51 @@ TEST(AdvancedApi, TruncatedPalettedAlphaAtLastPixel) {
 
 namespace {
 
+void RescalerGetScaledDimensionsTest(int src_width, int src_height,
+                                     int init_width, int init_height) {
+  constexpr uint64_t kMaxSize =
+      static_cast<uint64_t>(std::numeric_limits<int>::max() / 2);
+
+  int scaled_width = init_width;
+  int scaled_height = init_height;
+  const int ok = WebPRescalerGetScaledDimensions(src_width, src_height,
+                                                 &scaled_width, &scaled_height);
+
+  int expected_ok = 0;
+  uint64_t expected_w = 0;
+  uint64_t expected_h = 0;
+  if (src_width > 0 && src_height > 0 && init_width >= 0 && init_height >= 0 &&
+      (init_width > 0 || init_height > 0)) {
+    expected_w = static_cast<uint64_t>(init_width);
+    expected_h = static_cast<uint64_t>(init_height);
+    if (expected_w == 0) {
+      expected_w =
+          (static_cast<uint64_t>(src_width) * expected_h + src_height - 1) /
+          src_height;
+    } else if (expected_h == 0) {
+      expected_h =
+          (static_cast<uint64_t>(src_height) * expected_w + src_width - 1) /
+          src_width;
+    }
+    if (expected_w > 0 && expected_h > 0 && expected_w <= kMaxSize &&
+        expected_h <= kMaxSize) {
+      expected_ok = 1;
+    }
+  }
+
+  ASSERT_EQ(ok, expected_ok)
+      << "src=" << src_width << "x" << src_height << " init=" << init_width
+      << "x" << init_height << " scaled=" << scaled_width << "x"
+      << scaled_height;
+  if (ok) {
+    EXPECT_EQ(scaled_width, static_cast<int>(expected_w));
+    EXPECT_EQ(scaled_height, static_cast<int>(expected_h));
+  } else {
+    EXPECT_EQ(scaled_width, init_width);
+    EXPECT_EQ(scaled_height, init_height);
+  }
+}
+
 // Rescales a virtual `src_width x src_height` image formed by repeating
 // `src_row` (`src_stride == 0`) under the requested SIMD `optimization_index`.
 // Reusing a single row lets the fuzzer reach extreme aspect/shrink ratios
@@ -734,6 +780,24 @@ void RescalerTest(int src_width, int src_height, int dst_width, int dst_height,
 }
 
 }  // namespace
+
+FUZZ_TEST(AdvancedApi, RescalerGetScaledDimensionsTest)
+    .WithDomains(
+        /*src_width=*/fuzztest::OneOf(fuzztest::Just(0),
+                                      fuzztest::InRange(1, WEBP_MAX_DIMENSION),
+                                      fuzztest::Arbitrary<int>()),
+        /*src_height=*/
+        fuzztest::OneOf(fuzztest::Just(0),
+                        fuzztest::InRange(1, WEBP_MAX_DIMENSION),
+                        fuzztest::Arbitrary<int>()),
+        /*init_width=*/
+        fuzztest::OneOf(fuzztest::Just(0),
+                        fuzztest::InRange(0, WEBP_MAX_DIMENSION),
+                        fuzztest::Arbitrary<int>()),
+        /*init_height=*/
+        fuzztest::OneOf(fuzztest::Just(0),
+                        fuzztest::InRange(0, WEBP_MAX_DIMENSION),
+                        fuzztest::Arbitrary<int>()));
 
 // Mix small dimensions (1..64) with full WEBP_MAX_DIMENSION ranges so the
 // fuzzer hits both short SIMD tails and large 32-bit/64-bit accumulator paths.
