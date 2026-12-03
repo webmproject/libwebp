@@ -413,30 +413,46 @@ static uint8_t* WEBP_INDEXABLE EmitVP8XChunk(uint8_t* WEBP_INDEXABLE const dst,
   return dst + vp8x_size;
 }
 
+WebPMuxError MuxGetSynthesizedSize(const WebPMuxImage* wpi, size_t* size) {
+  size_t total_size;
+  int need_vp8x;
+  if (size != NULL) *size = 0;
+  if (wpi == NULL || size == NULL) return WEBP_MUX_INVALID_ARGUMENT;
+  // There should be at most one alpha chunk and exactly one img chunk.
+  if (wpi->img == NULL || wpi->img->next != NULL ||
+      (wpi->alpha != NULL && wpi->alpha->next != NULL)) {
+    return WEBP_MUX_BAD_DATA;
+  }
+  need_vp8x = (wpi->alpha != NULL);
+  // Note: No need to output ANMF chunk for a single image.
+  total_size = MuxAddRiffSize(
+      RIFF_HEADER_SIZE, need_vp8x ? CHUNK_HEADER_SIZE + VP8X_CHUNK_SIZE : 0);
+  if (need_vp8x) {
+    total_size = MuxAddRiffSize(total_size, ChunkDiskSize(wpi->alpha));
+  }
+  total_size = MuxAddRiffSize(total_size, ChunkDiskSize(wpi->img));
+  if (total_size > MAX_RIFF_SIZE) return WEBP_MUX_BAD_DATA;
+  *size = total_size;
+  return WEBP_MUX_OK;
+}
+
 // Assemble a single image WebP bitstream from 'wpi'.
 static WebPMuxError SynthesizeBitstream(const WebPMuxImage* const wpi,
                                         WebPData* const bitstream) {
-  uint8_t* WEBP_INDEXABLE dst;
+  size_t size = 0;
+  uint8_t* WEBP_BIDI_INDEXABLE data = NULL;
+  uint8_t* WEBP_INDEXABLE dst = NULL;
+  const WebPMuxError err = MuxGetSynthesizedSize(wpi, &size);
+  if (err != WEBP_MUX_OK) return err;
 
   // Allocate data.
-  const int need_vp8x = (wpi->alpha != NULL);
-  const size_t vp8x_size = need_vp8x ? CHUNK_HEADER_SIZE + VP8X_CHUNK_SIZE : 0;
-  const size_t alpha_size = need_vp8x ? ChunkDiskSize(wpi->alpha) : 0;
-  // Note: No need to output ANMF chunk for a single image.
-  const size_t size =
-      RIFF_HEADER_SIZE + vp8x_size + alpha_size + ChunkDiskSize(wpi->img);
-  uint8_t* WEBP_BIDI_INDEXABLE const data =
-      (uint8_t*)WebPSafeMalloc(1ULL, size);
+  data = (uint8_t*)WebPSafeMalloc(1ULL, size);
   if (data == NULL) return WEBP_MUX_MEMORY_ERROR;
-
-  // There should be at most one alpha chunk and exactly one img chunk.
-  assert(wpi->alpha == NULL || wpi->alpha->next == NULL);
-  assert(wpi->img != NULL && wpi->img->next == NULL);
 
   // Main RIFF header.
   dst = MuxEmitRiffHeader(data, size);
 
-  if (need_vp8x) {
+  if (wpi->alpha != NULL) {
     dst = EmitVP8XChunk(dst, wpi->width, wpi->height, ALPHA_FLAG);  // VP8X.
     dst = ChunkListEmit(wpi->alpha, dst);                           // ALPH.
   }
