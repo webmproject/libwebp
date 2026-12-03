@@ -20,6 +20,7 @@
 #endif
 
 #include <assert.h>
+#include <limits.h>
 
 #include "src/utils/bounds_safety.h"
 #include "src/webp/format_constants.h"
@@ -221,14 +222,15 @@ static WEBP_INLINE int BitsCtz(uint32_t n) {
 
 struct WebPPicture;
 
-// Returns 1 if |stride| >= step * width, 0 otherwise.
+// Returns 1 if |stride| >= step * width and stride != INT_MIN, 0 otherwise.
+// INT_MIN is rejected because it cannot be negated without signed overflow
+// (e.g., in WebPFlipBuffer()).
 WEBP_NODISCARD static WEBP_INLINE int CheckStride(int stride, int step,
                                                   int width) {
   uint64_t min_stride, abs_stride;
-  if (width <= 0 || step <= 0) return 0;
+  if (width <= 0 || step <= 0 || stride == INT_MIN) return 0;
   min_stride = (uint64_t)step * (uint64_t)width;
-  // Do not use abs(stride) as abs(INT_MIN) is undefined behavior.
-  abs_stride = (stride < 0) ? (uint64_t)-(int64_t)stride : (uint64_t)stride;
+  abs_stride = (stride < 0) ? (uint64_t)-stride : (uint64_t)stride;
   return (abs_stride >= min_stride);
 }
 

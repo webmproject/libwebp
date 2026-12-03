@@ -623,6 +623,56 @@ TEST(AdvancedApi, TruncatedPalettedAlphaAtLastPixel) {
   }
 }
 
+TEST(AdvancedApi, RejectsIntMinStride) {
+  const uint8_t pixel[4] = {10, 20, 30, 255};
+  uint8_t* webp = nullptr;
+  const size_t webp_size = WebPEncodeLosslessRGBA(pixel, 1, 1, 4, &webp);
+  ASSERT_NE(webp, nullptr);
+  ASSERT_GT(webp_size, 0u);
+
+  const int int_min = std::numeric_limits<int>::min();
+  for (int flip : {0, 1}) {
+    // RGBA external buffer with INT_MIN stride must be rejected.
+    {
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = flip;
+      config.output.colorspace = MODE_RGBA;
+      config.output.is_external_memory = 1;
+      uint8_t out[4] = {0};
+      config.output.u.RGBA.rgba = out;
+      config.output.u.RGBA.stride = int_min;
+      config.output.u.RGBA.size = sizeof(out);
+      EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
+    }
+
+    // YUVA external buffer with INT_MIN stride must also be rejected.
+    {
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = flip;
+      config.output.colorspace = MODE_YUVA;
+      config.output.is_external_memory = 1;
+      uint8_t y = 0, u = 0, v = 0, a = 0;
+      config.output.u.YUVA.y = &y;
+      config.output.u.YUVA.u = &u;
+      config.output.u.YUVA.v = &v;
+      config.output.u.YUVA.a = &a;
+      config.output.u.YUVA.y_size = 1;
+      config.output.u.YUVA.u_size = 1;
+      config.output.u.YUVA.v_size = 1;
+      config.output.u.YUVA.a_size = 1;
+      config.output.u.YUVA.y_stride = int_min;
+      config.output.u.YUVA.u_stride = 1;
+      config.output.u.YUVA.v_stride = 1;
+      config.output.u.YUVA.a_stride = 1;
+      EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
+    }
+  }
+
+  WebPFree(webp);
+}
+
 #if !defined(WEBP_REDUCE_SIZE)
 
 namespace {
