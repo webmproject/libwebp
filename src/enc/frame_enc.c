@@ -336,7 +336,7 @@ static void CodeResiduals(VP8BitWriter* const bw, VP8EncIterator* const it,
   for (y = 0; y < 4; ++y) {
     for (x = 0; x < 4; ++x) {
       const int ctx = it->top_nz[x] + it->left_nz[y];
-      VP8SetResidualCoeffs(rd->y_ac_levels[x + y * 4], &res);
+      VP8SetResidualCoeffs(rd->y_ac_levels + (x + y * 4) * 16, &res);
       it->top_nz[x] = it->left_nz[y] = PutCoeffs(bw, ctx, &res);
     }
   }
@@ -348,7 +348,7 @@ static void CodeResiduals(VP8BitWriter* const bw, VP8EncIterator* const it,
     for (y = 0; y < 2; ++y) {
       for (x = 0; x < 2; ++x) {
         const int ctx = it->top_nz[4 + ch + x] + it->left_nz[4 + ch + y];
-        VP8SetResidualCoeffs(rd->uv_levels[ch * 2 + x + y * 2], &res);
+        VP8SetResidualCoeffs(rd->uv_levels + (ch * 2 + x + y * 2) * 16, &res);
         it->top_nz[4 + ch + x] = it->left_nz[4 + ch + y] =
             PutCoeffs(bw, ctx, &res);
       }
@@ -386,7 +386,7 @@ static void RecordResiduals(VP8EncIterator* const it,
   for (y = 0; y < 4; ++y) {
     for (x = 0; x < 4; ++x) {
       const int ctx = it->top_nz[x] + it->left_nz[y];
-      VP8SetResidualCoeffs(rd->y_ac_levels[x + y * 4], &res);
+      VP8SetResidualCoeffs(rd->y_ac_levels + (x + y * 4) * 16, &res);
       it->top_nz[x] = it->left_nz[y] = VP8RecordCoeffs(ctx, &res);
     }
   }
@@ -397,7 +397,7 @@ static void RecordResiduals(VP8EncIterator* const it,
     for (y = 0; y < 2; ++y) {
       for (x = 0; x < 2; ++x) {
         const int ctx = it->top_nz[4 + ch + x] + it->left_nz[4 + ch + y];
-        VP8SetResidualCoeffs(rd->uv_levels[ch * 2 + x + y * 2], &res);
+        VP8SetResidualCoeffs(rd->uv_levels + (ch * 2 + x + y * 2) * 16, &res);
         it->top_nz[4 + ch + x] = it->left_nz[4 + ch + y] =
             VP8RecordCoeffs(ctx, &res);
       }
@@ -434,7 +434,7 @@ WEBP_NODISCARD static int RecordTokens(VP8EncIterator* const it,
   for (y = 0; y < 4; ++y) {
     for (x = 0; x < 4; ++x) {
       const int ctx = it->top_nz[x] + it->left_nz[y];
-      VP8SetResidualCoeffs(rd->y_ac_levels[x + y * 4], &res);
+      VP8SetResidualCoeffs(rd->y_ac_levels + (x + y * 4) * 16, &res);
       it->top_nz[x] = it->left_nz[y] = VP8RecordCoeffTokens(ctx, &res, tokens);
     }
   }
@@ -445,7 +445,7 @@ WEBP_NODISCARD static int RecordTokens(VP8EncIterator* const it,
     for (y = 0; y < 2; ++y) {
       for (x = 0; x < 2; ++x) {
         const int ctx = it->top_nz[4 + ch + x] + it->left_nz[4 + ch + y];
-        VP8SetResidualCoeffs(rd->uv_levels[ch * 2 + x + y * 2], &res);
+        VP8SetResidualCoeffs(rd->uv_levels + (ch * 2 + x + y * 2) * 16, &res);
         it->top_nz[4 + ch + x] = it->left_nz[4 + ch + y] =
             VP8RecordCoeffTokens(ctx, &res, tokens);
       }

@@ -252,7 +252,7 @@ int VP8GetCostLuma16(VP8EncIterator* const it, const VP8ModeScore* const rd) {
   for (y = 0; y < 4; ++y) {
     for (x = 0; x < 4; ++x) {
       const int ctx = it->top_nz[x] + it->left_nz[y];
-      VP8SetResidualCoeffs(rd->y_ac_levels[x + y * 4], &res);
+      VP8SetResidualCoeffs(rd->y_ac_levels + (x + y * 4) * 16, &res);
       R += VP8GetResidualCost(ctx, &res);
       it->top_nz[x] = it->left_nz[y] = (res.last >= 0);
     }
@@ -273,7 +273,7 @@ int VP8GetCostUV(VP8EncIterator* const it, const VP8ModeScore* const rd) {
     for (y = 0; y < 2; ++y) {
       for (x = 0; x < 2; ++x) {
         const int ctx = it->top_nz[4 + ch + x] + it->left_nz[4 + ch + y];
-        VP8SetResidualCoeffs(rd->uv_levels[ch * 2 + x + y * 2], &res);
+        VP8SetResidualCoeffs(rd->uv_levels + (ch * 2 + x + y * 2) * 16, &res);
         R += VP8GetResidualCost(ctx, &res);
         it->top_nz[4 + ch + x] = it->left_nz[4 + ch + y] = (res.last >= 0);
       }

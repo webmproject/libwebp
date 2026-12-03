@@ -109,7 +109,7 @@ static void PrintBlockInfo(const VP8EncIterator* const it,
   printf("y_ac_levels:\n");
   for (j = 0; j < 16; ++j) {
     for (i = is_i16 ? 1 : 0; i < 16; ++i) {
-      printf("%4d ", rd->y_ac_levels[j][i]);
+      printf("%4d ", rd->y_ac_levels[j * 16 + i]);
     }
     printf("\n");
   }
@@ -117,7 +117,7 @@ static void PrintBlockInfo(const VP8EncIterator* const it,
   printf("uv_levels (mode=%d):\n", rd->mode_uv);
   for (j = 0; j < 8; ++j) {
     for (i = 0; i < 16; ++i) {
-      printf("%4d ", rd->uv_levels[j][i]);
+      printf("%4d ", rd->uv_levels[j * 16 + i]);
     }
     printf("\n");
   }
@@ -760,12 +760,12 @@ static int ReconstructIntra16(VP8EncIterator* WEBP_RESTRICT const it,
   const VP8SegmentInfo* const dqm = &enc->dqm[it->mb->segment];
   int nz = 0;
   int n;
-  int16_t tmp[16][16], dc_tmp[16];
+  int16_t tmp[16 * 16], dc_tmp[16];
 
   for (n = 0; n < 16; n += 2) {
-    VP8FTransform2(src + VP8Scan[n], ref + VP8Scan[n], tmp[n]);
+    VP8FTransform2(src + VP8Scan[n], ref + VP8Scan[n], tmp + n * 16);
   }
-  VP8FTransformWHT(tmp[0], dc_tmp);
+  VP8FTransformWHT(tmp, dc_tmp);
   nz |= VP8EncQuantizeBlockWHT(dc_tmp, rd->y_dc_levels, &dqm->y2) << 24;
 
   if (DO_TRELLIS_I16 && it->do_trellis) {
@@ -775,10 +775,10 @@ static int ReconstructIntra16(VP8EncIterator* WEBP_RESTRICT const it,
       for (x = 0; x < 4; ++x, ++n) {
         const int ctx = it->top_nz[x] + it->left_nz[y];
         const int non_zero = TrellisQuantizeBlock(
-            enc, tmp[n], rd->y_ac_levels[n], ctx, TYPE_I16_AC, &dqm->y1,
-            dqm->lambda_trellis_i16);
+            enc, tmp + n * 16, rd->y_ac_levels + n * 16, ctx, TYPE_I16_AC,
+            &dqm->y1, dqm->lambda_trellis_i16);
         it->top_nz[x] = it->left_nz[y] = non_zero;
-        rd->y_ac_levels[n][0] = 0;
+        rd->y_ac_levels[n * 16] = 0;
         nz |= non_zero << n;
       }
     }
@@ -786,17 +786,19 @@ static int ReconstructIntra16(VP8EncIterator* WEBP_RESTRICT const it,
     for (n = 0; n < 16; n += 2) {
       // Zero-out the first coeff, so that: a) nz is correct below, and
       // b) finding 'last' non-zero coeffs in SetResidualCoeffs() is simplified.
-      tmp[n][0] = tmp[n + 1][0] = 0;
-      nz |= VP8EncQuantize2Blocks(tmp[n], rd->y_ac_levels[n], &dqm->y1) << n;
-      assert(rd->y_ac_levels[n + 0][0] == 0);
-      assert(rd->y_ac_levels[n + 1][0] == 0);
+      tmp[n * 16] = tmp[(n + 1) * 16] = 0;
+      nz |= VP8EncQuantize2Blocks(tmp + n * 16, rd->y_ac_levels + n * 16,
+                                  &dqm->y1)
+            << n;
+      assert(rd->y_ac_levels[(n + 0) * 16] == 0);
+      assert(rd->y_ac_levels[(n + 1) * 16] == 0);
     }
   }
 
   // Transform back
-  VP8TransformWHT(dc_tmp, tmp[0]);
+  VP8TransformWHT(dc_tmp, tmp);
   for (n = 0; n < 16; n += 2) {
-    VP8ITransform(ref + VP8Scan[n], tmp[n], yuv_out + VP8Scan[n], 1);
+    VP8ITransform(ref + VP8Scan[n], tmp + n * 16, yuv_out + VP8Scan[n], 1);
   }
 
   return nz;
@@ -854,7 +856,7 @@ static int QuantizeSingle(int16_t* WEBP_RESTRICT const v,
 
 static void CorrectDCValues(const VP8EncIterator* WEBP_RESTRICT const it,
                             const VP8Matrix* WEBP_RESTRICT const mtx,
-                            int16_t tmp[][16],
+                            int16_t tmp[8 * 16],
                             VP8ModeScore* WEBP_RESTRICT const rd) {
   //         | top[0] | top[1]
   // --------+--------+---------
@@ -867,16 +869,16 @@ static void CorrectDCValues(const VP8EncIterator* WEBP_RESTRICT const it,
   for (ch = 0; ch <= 1; ++ch) {
     const int8_t* const top = it->top_derr[it->x][ch];
     const int8_t* const left = it->left_derr[ch];
-    int16_t (*const c)[16] = &tmp[ch * 4];
+    int16_t* const c = tmp + ch * 4 * 16;
     int err0, err1, err2, err3;
-    c[0][0] += (C1 * top[0] + C2 * left[0]) >> (DSHIFT - DSCALE);
-    err0 = QuantizeSingle(&c[0][0], mtx);
-    c[1][0] += (C1 * top[1] + C2 * err0) >> (DSHIFT - DSCALE);
-    err1 = QuantizeSingle(&c[1][0], mtx);
-    c[2][0] += (C1 * err0 + C2 * left[1]) >> (DSHIFT - DSCALE);
-    err2 = QuantizeSingle(&c[2][0], mtx);
-    c[3][0] += (C1 * err1 + C2 * err2) >> (DSHIFT - DSCALE);
-    err3 = QuantizeSingle(&c[3][0], mtx);
+    c[0 * 16] += (C1 * top[0] + C2 * left[0]) >> (DSHIFT - DSCALE);
+    err0 = QuantizeSingle(&c[0 * 16], mtx);
+    c[1 * 16] += (C1 * top[1] + C2 * err0) >> (DSHIFT - DSCALE);
+    err1 = QuantizeSingle(&c[1 * 16], mtx);
+    c[2 * 16] += (C1 * err0 + C2 * left[1]) >> (DSHIFT - DSCALE);
+    err2 = QuantizeSingle(&c[2 * 16], mtx);
+    c[3 * 16] += (C1 * err1 + C2 * err2) >> (DSHIFT - DSCALE);
+    err3 = QuantizeSingle(&c[3 * 16], mtx);
     // error 'err' is bounded by mtx->q[0] which is 132 at max. Hence
     // err >> DSCALE will fit in an int8_t type if DSCALE>=1.
     assert(abs(err1) <= 127 && abs(err2) <= 127 && abs(err3) <= 127);
@@ -915,10 +917,10 @@ static int ReconstructUV(VP8EncIterator* WEBP_RESTRICT const it,
   const VP8SegmentInfo* const dqm = &enc->dqm[it->mb->segment];
   int nz = 0;
   int n;
-  int16_t tmp[8][16];
+  int16_t tmp[8 * 16];
 
   for (n = 0; n < 8; n += 2) {
-    VP8FTransform2(src + VP8ScanUV[n], ref + VP8ScanUV[n], tmp[n]);
+    VP8FTransform2(src + VP8ScanUV[n], ref + VP8ScanUV[n], tmp + n * 16);
   }
   if (it->top_derr != NULL) CorrectDCValues(it, &dqm->uv, tmp, rd);
 
@@ -929,8 +931,8 @@ static int ReconstructUV(VP8EncIterator* WEBP_RESTRICT const it,
         for (x = 0; x < 2; ++x, ++n) {
           const int ctx = it->top_nz[4 + ch + x] + it->left_nz[4 + ch + y];
           const int non_zero = TrellisQuantizeBlock(
-              enc, tmp[n], rd->uv_levels[n], ctx, TYPE_CHROMA_A, &dqm->uv,
-              dqm->lambda_trellis_uv);
+              enc, tmp + n * 16, rd->uv_levels + n * 16, ctx, TYPE_CHROMA_A,
+              &dqm->uv, dqm->lambda_trellis_uv);
           it->top_nz[4 + ch + x] = it->left_nz[4 + ch + y] = non_zero;
           nz |= non_zero << n;
         }
@@ -938,12 +940,14 @@ static int ReconstructUV(VP8EncIterator* WEBP_RESTRICT const it,
     }
   } else {
     for (n = 0; n < 8; n += 2) {
-      nz |= VP8EncQuantize2Blocks(tmp[n], rd->uv_levels[n], &dqm->uv) << n;
+      nz |=
+          VP8EncQuantize2Blocks(tmp + n * 16, rd->uv_levels + n * 16, &dqm->uv)
+          << n;
     }
   }
 
   for (n = 0; n < 8; n += 2) {
-    VP8ITransform(ref + VP8ScanUV[n], tmp[n], yuv_out + VP8ScanUV[n], 1);
+    VP8ITransform(ref + VP8ScanUV[n], tmp + n * 16, yuv_out + VP8ScanUV[n], 1);
   }
   return (nz << 16);
 }
@@ -1008,7 +1012,7 @@ static void PickBestIntra16(VP8EncIterator* WEBP_RESTRICT const it,
     rd_cur->R = VP8GetCostLuma16(it, rd_cur);
     if (is_flat) {
       // refine the first impression (which was in pixel space)
-      is_flat = IsFlat(rd_cur->y_ac_levels[0], kNumBlocks, FLATNESS_LIMIT_I16);
+      is_flat = IsFlat(rd_cur->y_ac_levels, kNumBlocks, FLATNESS_LIMIT_I16);
       if (is_flat) {
         // Block is very flat. We put emphasis on the distortion being very low!
         rd_cur->D *= 2;
@@ -1114,8 +1118,8 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
         CopyScore(&rd_i4, &rd_tmp);
         best_mode = mode;
         SwapPtr(&tmp_dst, &best_block);
-        memcpy(rd_best.y_ac_levels[it->i4], tmp_levels,
-               sizeof(rd_best.y_ac_levels[it->i4]));
+        memcpy(rd_best.y_ac_levels + it->i4 * 16, tmp_levels,
+               sizeof(tmp_levels));
       }
     }
     SetRDScore(dqm->lambda_mode, &rd_i4);
@@ -1170,7 +1174,7 @@ static void PickBestUV(VP8EncIterator* WEBP_RESTRICT const it,
     rd_uv.SD = 0;  // not calling TDisto here: it tends to flatten areas.
     rd_uv.H = VP8FixedCostsUV[mode];
     rd_uv.R = VP8GetCostUV(it, &rd_uv);
-    if (mode > 0 && IsFlat(rd_uv.uv_levels[0], kNumBlocks, FLATNESS_LIMIT_UV)) {
+    if (mode > 0 && IsFlat(rd_uv.uv_levels, kNumBlocks, FLATNESS_LIMIT_UV)) {
       rd_uv.R += FLATNESS_PENALTY * kNumBlocks;
     }
 
@@ -1213,7 +1217,7 @@ static void SimpleQuantize(VP8EncIterator* WEBP_RESTRICT const it,
       const uint8_t* const src = it->yuv_in + Y_OFF_ENC + VP8Scan[it->i4];
       uint8_t* const dst = it->yuv_out + Y_OFF_ENC + VP8Scan[it->i4];
       MakeIntra4Preds(it);
-      nz |= ReconstructIntra4(it, rd->y_ac_levels[it->i4], src, dst, mode)
+      nz |= ReconstructIntra4(it, rd->y_ac_levels + it->i4 * 16, src, dst, mode)
             << it->i4;
     } while (VP8IteratorRotateI4(it, it->yuv_out + Y_OFF_ENC));
   }
@@ -1299,7 +1303,7 @@ static void RefineUsingDistortion(VP8EncIterator* WEBP_RESTRICT const it,
         break;
       } else {  // reconstruct partial block inside yuv_out2 buffer
         uint8_t* const tmp_dst = it->yuv_out2 + Y_OFF_ENC + VP8Scan[it->i4];
-        nz |= ReconstructIntra4(it, rd->y_ac_levels[it->i4], src, tmp_dst,
+        nz |= ReconstructIntra4(it, rd->y_ac_levels + it->i4 * 16, src, tmp_dst,
                                 best_i4_mode)
               << it->i4;
       }
