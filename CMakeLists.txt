@@ -42,6 +42,7 @@ option(WEBP_BUILD_WEBPMUX "Build the webpmux command line tool." ON)
 option(WEBP_BUILD_EXTRAS "Build extras." ON)
 option(WEBP_BUILD_WEBP_JS "Emscripten build of webp.js." OFF)
 option(WEBP_BUILD_FUZZTEST "Build the fuzztest tests." OFF)
+option(WEBP_BUILD_TESTS "Build the unit tests." OFF)
 option(WEBP_USE_THREAD "Enable threading support" ON)
 option(WEBP_NEAR_LOSSLESS "Enable near-lossless encoding" ON)
 option(WEBP_ENABLE_SWAP_16BIT_CSP "Enable byte swap for 16 bit colorspaces."
@@ -115,7 +116,8 @@ if(WEBP_BUILD_ANIM_UTILS
    OR WEBP_BUILD_DWEBP
    OR WEBP_BUILD_EXTRAS
    OR WEBP_BUILD_GIF2WEBP
-   OR WEBP_BUILD_IMG2WEBP)
+   OR WEBP_BUILD_IMG2WEBP
+   OR WEBP_BUILD_TESTS)
   set(WEBP_FIND_IMG_LIBS TRUE)
 else()
   set(WEBP_FIND_IMG_LIBS FALSE)
@@ -514,6 +516,7 @@ if(WEBP_BUILD_ANIM_UTILS
    OR WEBP_BUILD_FUZZTEST
    OR WEBP_BUILD_GIF2WEBP
    OR WEBP_BUILD_IMG2WEBP
+   OR WEBP_BUILD_TESTS
    OR WEBP_BUILD_VWEBP
    OR WEBP_BUILD_WEBPMUX
    OR WEBP_BUILD_WEBPINFO)
@@ -806,6 +809,11 @@ endif()
 
 if(WEBP_BUILD_FUZZTEST)
   add_subdirectory(tests/fuzzer)
+endif()
+
+if(WEBP_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
 endif()
 
 # Install the different headers and libraries.
