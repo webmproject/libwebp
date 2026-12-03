@@ -173,6 +173,48 @@ TEST(Enc, ValidateConfigRejectsNaN) {
   }
 }
 
+#if !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+
+TEST(Enc, PlaneDistortionRejectsOverflowingStride) {
+  std::vector<uint8_t> buf(16, 42);
+  float distortion = 0.f;
+  float result = 0.f;
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), static_cast<size_t>(-1), buf.data(),
+                                4, 1, 2, 1, 0, &distortion, &result),
+            0);
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(),
+                                static_cast<size_t>(PTRDIFF_MAX) + 1, 1, 2, 1,
+                                0, &distortion, &result),
+            0);
+  EXPECT_EQ(
+      WebPPlaneDistortion(buf.data(), static_cast<size_t>(PTRDIFF_MAX),
+                          buf.data(), 4, 1, 2, 1, 2, &distortion, &result),
+      0);
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(), 4, 4, 4, 1, 0,
+                                &distortion, &result),
+            1);
+}
+
+#endif  // !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+
+TEST(Enc, PictureHasTransparencyRejectsInvalidGeometry) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+
+  std::vector<uint32_t> buf(8, 0x80ffffffu);
+  pic.use_argb = 1;
+  pic.width = 4;
+  pic.height = 2;
+  pic.argb = buf.data();
+  pic.argb_stride = 1 << 30;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+  pic.argb_stride = 2;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+  pic.argb_stride = 4;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 1);
+}
+
 namespace {
 
 #if !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))

@@ -495,6 +495,12 @@ int VP8FilterStrengthFromDelta(int sharpness, int delta);
 
 // misc utils for picture_*.c:
 
+#ifdef PTRDIFF_MAX
+#define WEBP_PTRDIFF_MAX PTRDIFF_MAX
+#else
+#define WEBP_PTRDIFF_MAX ((ptrdiff_t)(~(size_t)0 >> 1))
+#endif
+
 // Returns true if 'picture' is non-NULL and dimensions/colorspace are within
 // their valid ranges. If returning false, the 'error_code' in 'picture' is
 // updated.

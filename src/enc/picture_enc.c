@@ -48,9 +48,6 @@ int WebPPictureInitInternal(WebPPicture* picture, int version) {
 
 //------------------------------------------------------------------------------
 
-#ifndef PTRDIFF_MAX
-#define PTRDIFF_MAX ((ptrdiff_t)(~(size_t)0 >> 1))
-#endif
 #ifndef UINTPTR_MAX
 #define UINTPTR_MAX ((uintptr_t)-1)
 #endif
@@ -72,8 +69,9 @@ static int CheckMemoryBounds(const void* ptr, int stride, int step, int width,
   row_span = (uint64_t)(height - 1) * abs_stride;
   width_bytes = (uint64_t)width * (uint64_t)step;
 
-  // Check that the total plane size fits in addressable limits (PTRDIFF_MAX).
-  if (row_span > (uint64_t)PTRDIFF_MAX - width_bytes) return 0;
+  // Check that the total plane size fits in addressable limits
+  // (WEBP_PTRDIFF_MAX).
+  if (row_span > (uint64_t)WEBP_PTRDIFF_MAX - width_bytes) return 0;
 
   total_bytes = row_span + width_bytes;
   addr = (uintptr_t)ptr;

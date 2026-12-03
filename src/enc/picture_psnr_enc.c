@@ -42,10 +42,10 @@ static double AccumulateLSIM(const uint8_t* src, ptrdiff_t src_stride,
   double total_sse = 0.;
   for (y = 0; y < h; ++y) {
     const int y_0 = (y - RADIUS < 0) ? 0 : y - RADIUS;
-    const int y_1 = (y + RADIUS + 1 >= h) ? h : y + RADIUS + 1;
+    const int y_1 = (y >= h - RADIUS - 1) ? h : y + RADIUS + 1;
     for (x = 0; x < w; ++x) {
       const int x_0 = (x - RADIUS < 0) ? 0 : x - RADIUS;
-      const int x_1 = (x + RADIUS + 1 >= w) ? w : x + RADIUS + 1;
+      const int x_1 = (x >= w - RADIUS - 1) ? w : x + RADIUS + 1;
       double best_sse = 255. * 255.;
       const double value = (double)ref[y * ref_stride + x];
       int i, j;
@@ -69,11 +69,12 @@ static double AccumulateSSE(const uint8_t* src, ptrdiff_t src_stride,
                             int h) {
   int y;
   double total_sse = 0.;
-  for (y = 0; y < h; ++y) {
+  for (y = 0; y < h - 1; ++y) {
     total_sse += VP8AccumulateSSE(src, ref, w);
     src += src_stride;
     ref += ref_stride;
   }
+  total_sse += VP8AccumulateSSE(src, ref, w);
   return total_sse;
 }
 
@@ -146,6 +147,17 @@ int WebPPlaneDistortion(const uint8_t* src, size_t src_stride,
       distortion == NULL) {
     return 0;
   }
+  {
+    const size_t row_bytes = (size_t)width * x_step;
+    if (src_stride > (size_t)WEBP_PTRDIFF_MAX ||
+        ref_stride > (size_t)WEBP_PTRDIFF_MAX ||
+        (size_t)(height - 1) >
+            ((size_t)WEBP_PTRDIFF_MAX - row_bytes) / src_stride ||
+        (size_t)(height - 1) >
+            ((size_t)WEBP_PTRDIFF_MAX - row_bytes) / ref_stride) {
+      return 0;
+    }
+  }
 
   VP8SSIMDspInit();
   if (x_step != 1) {  // extract a packed plane if needed
@@ -217,7 +229,7 @@ int WebPPictureDistortion(const WebPPicture* src, const WebPPicture* ref,
       goto Error;
     }
     total_distortion += distortion;
-    total_size += w * h;
+    total_size += (double)w * h;
   }
 
   results[4] = (type == 1) ? (float)GetLogSSIM(total_distortion, total_size)

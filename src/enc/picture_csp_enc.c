@@ -56,7 +56,7 @@ static int CheckNonOpaque(const uint8_t* alpha, int width, int height,
 
 // Checking for the presence of non-opaque alpha.
 int WebPPictureHasTransparency(const WebPPicture* picture) {
-  if (picture == NULL) return 0;
+  if (picture == NULL || !WebPValidatePicture(picture)) return 0;
   if (picture->use_argb) {
     if (picture->argb != NULL) {
       return CheckNonOpaque(
