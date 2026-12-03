@@ -104,13 +104,14 @@ static WEBP_INLINE int VP8LHistogramNumCodes(int palette_code_bits) {
 }
 
 // Builds the histogram image. pic and percent are for progress.
+// Allocates and returns the final compact histogram set in *image_histo_out
+// (which the caller must free via VP8LFreeHistogramSet).
 // Returns false in case of error (stored in pic->error_code).
 WEBP_NODISCARD int VP8LGetHistoImageSymbols(
     int xsize, int ysize, const VP8LBackwardRefs* const refs, int quality,
     int low_effort, int histogram_bits, int cache_bits,
-    VP8LHistogramSet* const image_histo, VP8LHistogram* const tmp_histo,
-    uint32_t* const histogram_symbols, const WebPPicture* const pic,
-    int percent_range, int* const percent);
+    VP8LHistogramSet** const image_histo_out, uint32_t* const histogram_symbols,
+    const WebPPicture* const pic, int percent_range, int* const percent);
 
 // Returns the entropy for the symbols in the input array.
 uint64_t VP8LBitsEntropy(const uint32_t* const array, int n);

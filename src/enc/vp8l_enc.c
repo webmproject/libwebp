@@ -903,7 +903,6 @@ WEBP_NODISCARD static int EncodeImageInternal(
   int remaining_percent = percent_range;
   int percent_start = *percent;
   VP8LHistogramSet* histogram_image = NULL;
-  VP8LHistogram* tmp_histo = NULL;
   uint32_t i, histogram_image_size = 0;
   size_t bit_array_size = 0;
   HuffmanTree* const huff_tree = (HuffmanTree*)WebPSafeMalloc(
@@ -981,20 +980,12 @@ WEBP_NODISCARD static int EncodeImageInternal(
       VP8LBitWriterReset(&bw_init, bw);
 
       // Build histogram image and symbols from backward references.
-      histogram_image =
-          VP8LAllocateHistogramSet(histogram_image_xysize, cache_bits_tmp);
-      tmp_histo = VP8LAllocateHistogram(cache_bits_tmp);
-      if (histogram_image == NULL || tmp_histo == NULL) {
-        WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
-        goto Error;
-      }
-
       i_percent_range = i_remaining_percent / 3;
       i_remaining_percent -= i_percent_range;
       if (!VP8LGetHistoImageSymbols(
               width, height, &refs_array[i_cache], quality, low_effort,
-              histogram_bits, cache_bits_tmp, histogram_image, tmp_histo,
-              histogram_argb, pic, i_percent_range, percent)) {
+              histogram_bits, cache_bits_tmp, &histogram_image, histogram_argb,
+              pic, i_percent_range, percent)) {
         goto Error;
       }
       // Create Huffman bit lengths and codes for each histogram image.
@@ -1002,9 +993,6 @@ WEBP_NODISCARD static int EncodeImageInternal(
       bit_array_size = 5 * histogram_image_size;
       huffman_codes = (HuffmanTreeCode*)WebPSafeCalloc(bit_array_size,
                                                        sizeof(*huffman_codes));
-      // Note: some histogram_image entries may point to tmp_histos[], so the
-      // latter need to outlive the following call to
-      // GetHuffBitLengthsAndCodes().
       if (huffman_codes == NULL ||
           !GetHuffBitLengthsAndCodes(histogram_image, huffman_codes)) {
         WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
@@ -1013,10 +1001,6 @@ WEBP_NODISCARD static int EncodeImageInternal(
       // Free combined histograms.
       VP8LFreeHistogramSet(histogram_image);
       histogram_image = NULL;
-
-      // Free scratch histograms.
-      VP8LFreeHistogram(tmp_histo);
-      tmp_histo = NULL;
 
       // Color Cache parameters.
       if (cache_bits_tmp > 0) {
@@ -1107,7 +1091,6 @@ Error:
   WebPSafeFree(tokens);
   WebPSafeFree(huff_tree);
   VP8LFreeHistogramSet(histogram_image);
-  VP8LFreeHistogram(tmp_histo);
   VP8LHashChainClear(&hash_chain_histogram);
   if (huffman_codes != NULL) {
     WebPSafeFree(huffman_codes->codes);

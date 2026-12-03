@@ -630,16 +630,14 @@ static void HistogramBuild(int xsize, int histo_bits,
   }
 }
 
-// Copies the histograms and computes its bit_cost.
-static void HistogramCopyAndAnalyze(VP8LHistogramSet* const orig_histo,
-                                    VP8LHistogramSet* const image_histo) {
+// Computes each tile histogram's bit_cost in-place and compacts non-empty tiles
+// to the front while preserving tile order.
+static void HistogramAnalyzeInPlace(VP8LHistogramSet* const image_histo) {
   int i;
-  VP8LHistogram** const orig_histograms = orig_histo->histograms;
+  int write_idx = 0;
   VP8LHistogram** const histograms = image_histo->histograms;
-  assert(image_histo->max_size == orig_histo->max_size);
-  image_histo->size = 0;
-  for (i = 0; i < orig_histo->max_size; ++i) {
-    VP8LHistogram* const histo = orig_histograms[i];
+  for (i = 0; i < image_histo->max_size; ++i) {
+    VP8LHistogram* const histo = histograms[i];
     ComputeHistogramCost(histo);
 
     // Skip the histogram if it is completely empty, which can happen for tiles
@@ -649,13 +647,14 @@ static void HistogramCopyAndAnalyze(VP8LHistogramSet* const orig_histo,
         !histo->is_used[DISTANCE]) {
       // The first histogram is always used.
       assert(i > 0);
-      orig_histograms[i] = NULL;
     } else {
-      // Copy histograms from orig_histo[] to image_histo[].
-      HistogramCopy(histo, histograms[image_histo->size]);
-      ++image_histo->size;
+      if (write_idx != i) {
+        HistogramSwap(&histograms[write_idx], &histograms[i]);
+      }
+      ++write_idx;
     }
   }
+  image_histo->size = write_idx;
 }
 
 // Partition histograms to different entropy bins for three dominant (literal,
@@ -1070,56 +1069,82 @@ End:
 // -----------------------------------------------------------------------------
 // Histogram refinement
 
-// Find the best 'out' histogram for each of the 'in' histograms.
-// At call-time, 'out' contains the histograms of the clusters.
-// Note: we assume that out[]->bit_cost is already up-to-date.
-static void HistogramRemap(const VP8LHistogramSet* const in,
-                           VP8LHistogramSet* const out,
-                           uint32_t* const symbols) {
-  int i;
-  VP8LHistogram** const in_histo = in->histograms;
-  VP8LHistogram** const out_histo = out->histograms;
-  const int in_size = out->max_size;
-  const int out_size = out->size;
-  if (out_size > 1) {
-    for (i = 0; i < in_size; ++i) {
+// Find the best cluster in 'clusters' for every tile by streaming 'refs' one
+// tile row at a time, writing cluster assignments to 'symbols' and recomputing
+// the final histograms in 'out'.
+// Note: we assume that clusters->histograms[]->bit_cost is already up-to-date.
+WEBP_NODISCARD static int HistogramRemapStreaming(
+    int xsize, int histogram_bits, int histo_xsize, int histo_ysize,
+    int cache_bits, const VP8LBackwardRefs* const refs,
+    const VP8LHistogramSet* const clusters, VP8LHistogramSet* const out,
+    uint32_t* const symbols) {
+  VP8LHistogramSet* const row_histos =
+      VP8LAllocateHistogramSet(histo_xsize, cache_bits);
+  const int out_size = clusters->size;
+  int x = 0, y = 0, ty;
+  VP8LRefsCursor c;
+  if (row_histos == NULL) return 0;
+
+  assert(histogram_bits > 0);
+  VP8LHistogramSetClear(out);
+  out->size = out_size;
+  c = VP8LRefsCursorInit(refs);
+  for (ty = 0; ty < histo_ysize; ++ty) {
+    const int y_end = (ty + 1) << histogram_bits;
+    int tx;
+    if (!VP8LRefsCursorOk(&c) || y >= y_end) {
+      for (tx = 0; tx < histo_xsize; ++tx) {
+        const int i = ty * histo_xsize + tx;
+        assert(i > 0);
+        symbols[i] = symbols[i - 1];
+      }
+      continue;
+    }
+    VP8LHistogramSetClear(row_histos);
+    while (VP8LRefsCursorOk(&c) && y < y_end) {
+      while (VP8LRefsCursorOk(&c) && x < xsize) {
+        const PixOrCopy* const v = c.cur_pos;
+        HistogramAddSinglePixOrCopy(row_histos->histograms[x >> histogram_bits],
+                                    v, NULL, 0);
+        x += PixOrCopyLength(v);
+        VP8LRefsCursorNext(&c);
+      }
+      while (x >= xsize) {
+        x -= xsize;
+        ++y;
+      }
+    }
+    for (tx = 0; tx < histo_xsize; ++tx) {
+      const int i = ty * histo_xsize + tx;
+      VP8LHistogram* const h = row_histos->histograms[tx];
+      int k;
       int best_out = 0;
       int64_t best_bits = WEBP_INT64_MAX;
-      int k;
-      if (in_histo[i] == NULL) {
+      ComputeHistogramCost(h);
+      if (!h->is_used[LITERAL] && !h->is_used[RED] && !h->is_used[BLUE] &&
+          !h->is_used[ALPHA] && !h->is_used[DISTANCE]) {
         // Arbitrarily set to the previous value if unused to help future LZ77.
-        // in_histo[0] is always used, cf. HistogramCopyAndAnalyze()
+        // Tile 0 always contains pixel (0, 0) and is never empty.
         assert(i > 0);
         symbols[i] = symbols[i - 1];
         continue;
       }
       for (k = 0; k < out_size; ++k) {
         int64_t cur_bits;
-        if (HistogramAddThresh(out_histo[k], in_histo[i], best_bits,
+        if (HistogramAddThresh(clusters->histograms[k], h, best_bits,
                                &cur_bits)) {
           best_bits = cur_bits;
           best_out = k;
         }
       }
       symbols[i] = best_out;
-    }
-  } else {
-    assert(out_size == 1);
-    for (i = 0; i < in_size; ++i) {
-      symbols[i] = 0;
+      HistogramAdd(h, out->histograms[best_out], out->histograms[best_out]);
     }
   }
+  assert(!VP8LRefsCursorOk(&c));
 
-  // Recompute each out based on raw and symbols.
-  VP8LHistogramSetClear(out);
-  out->size = out_size;
-
-  for (i = 0; i < in_size; ++i) {
-    int idx;
-    if (in_histo[i] == NULL) continue;
-    idx = symbols[i];
-    HistogramAdd(in_histo[i], out_histo[idx], out_histo[idx]);
-  }
+  VP8LFreeHistogramSet(row_histos);
+  return 1;
 }
 
 static int32_t GetCombineCostFactor(int histo_size, int quality) {
@@ -1136,8 +1161,7 @@ static int32_t GetCombineCostFactor(int histo_size, int quality) {
 int VP8LGetHistoImageSymbols(int xsize, int ysize,
                              const VP8LBackwardRefs* const refs, int quality,
                              int low_effort, int histogram_bits, int cache_bits,
-                             VP8LHistogramSet* const image_histo,
-                             VP8LHistogram* const tmp_histo,
+                             VP8LHistogramSet** const image_histo_out,
                              uint32_t* const histogram_symbols,
                              const WebPPicture* const pic, int percent_range,
                              int* const percent) {
@@ -1146,27 +1170,37 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
   const int histo_ysize =
       histogram_bits ? VP8LSubSampleSize(ysize, histogram_bits) : 1;
   const int image_histo_raw_size = histo_xsize * histo_ysize;
-  VP8LHistogramSet* const orig_histo =
+  VP8LHistogramSet* image_histo =
       VP8LAllocateHistogramSet(image_histo_raw_size, cache_bits);
+  VP8LHistogram* tmp_histo = NULL;
+  VP8LHistogramSet* clusters = NULL;
+  VP8LHistogramSet* out_histo = NULL;
   // Don't attempt linear bin-partition heuristic for
   // histograms of small sizes (as bin_map will be very sparse) and
   // maximum quality q==100 (to preserve the compression gains at that level).
   const int entropy_combine_num_bins = low_effort ? NUM_PARTITIONS : BIN_SIZE;
   int entropy_combine;
-  if (orig_histo == NULL) {
+  int out_size, i;
+  *image_histo_out = NULL;
+  if (image_histo == NULL) {
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
     goto Error;
   }
 
-  // Construct the histograms from backward references.
-  HistogramBuild(xsize, histogram_bits, refs, orig_histo);
-  HistogramCopyAndAnalyze(orig_histo, image_histo);
+  // Construct the histograms directly into image_histo and analyze in-place.
+  HistogramBuild(xsize, histogram_bits, refs, image_histo);
+  HistogramAnalyzeInPlace(image_histo);
   entropy_combine =
       (image_histo->size > entropy_combine_num_bins * 2) && (quality < 100);
 
   if (entropy_combine) {
     const int32_t combine_cost_factor =
         GetCombineCostFactor(image_histo_raw_size, quality);
+    tmp_histo = VP8LAllocateHistogram(cache_bits);
+    if (tmp_histo == NULL) {
+      WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+      goto Error;
+    }
 
     HistogramAnalyzeEntropyBin(image_histo, low_effort);
     // Collapse histograms with similar entropy.
@@ -1194,14 +1228,51 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     }
   }
 
-  // Find the optimal map from original histograms to the final ones.
-  HistogramRemap(orig_histo, image_histo, histogram_symbols);
+  // Compact surviving clusters and release the full tile set before remapping.
+  out_size = image_histo->size;
+  assert(out_size >= 1);
+  out_histo = VP8LAllocateHistogramSet(out_size, cache_bits);
+  if (out_histo == NULL) {
+    WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+    goto Error;
+  }
+  for (i = 0; i < out_size; ++i) {
+    HistogramCopy(image_histo->histograms[i], out_histo->histograms[i]);
+  }
+  if (out_size == 1) {
+    for (i = 0; i < image_histo_raw_size; ++i) {
+      histogram_symbols[i] = 0;
+    }
+  } else {
+    // Release the full tile set before allocating the remapped output set so
+    // image_histo, clusters, and out_histo are never live simultaneously.
+    VP8LFreeHistogramSet(image_histo);
+    image_histo = NULL;
+    VP8LFreeHistogram(tmp_histo);
+    tmp_histo = NULL;
+
+    clusters = out_histo;
+    out_histo = VP8LAllocateHistogramSet(out_size, cache_bits);
+    if (out_histo == NULL ||
+        !HistogramRemapStreaming(xsize, histogram_bits, histo_xsize,
+                                 histo_ysize, cache_bits, refs, clusters,
+                                 out_histo, histogram_symbols)) {
+      WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+      goto Error;
+    }
+  }
 
   if (!WebPReportProgress(pic, *percent + percent_range, percent)) {
     goto Error;
   }
 
+  *image_histo_out = out_histo;
+  out_histo = NULL;
+
 Error:
-  VP8LFreeHistogramSet(orig_histo);
+  VP8LFreeHistogramSet(image_histo);
+  VP8LFreeHistogram(tmp_histo);
+  VP8LFreeHistogramSet(clusters);
+  VP8LFreeHistogramSet(out_histo);
   return (pic->error_code == VP8_ENC_OK);
 }
