@@ -28,8 +28,6 @@
 #include "webp/decode.h"
 #include "webp/types.h"
 
-static int verbose = 0;
-static int quiet = 0;
 #ifndef WEBP_DLL
 #ifdef __cplusplus
 extern "C" {
@@ -43,7 +41,8 @@ extern void* VP8GetCPUInfo;  // opaque forward declaration.
 #endif  // WEBP_DLL
 
 static int SaveOutput(const WebPDecBuffer* const buffer,
-                      WebPOutputFileFormat format, const char* const out_file) {
+                      WebPOutputFileFormat format, const char* const out_file,
+                      int quiet, int verbose) {
   const int use_stdout = (out_file != NULL) && !WSTRCMP(out_file, "-");
   int ok = 1;
   Stopwatch stop_watch;
@@ -192,6 +191,8 @@ int main(int argc, const char* argv[]) {
   const uint8_t* data = NULL;
 
   int incremental = 0;
+  int verbose = 0;
+  int quiet = 0;
   int c;
 
   INIT_WARGV(argc, argv);
@@ -440,7 +441,7 @@ int main(int argc, const char* argv[]) {
               bitstream->has_alpha ? " (with alpha)" : "",
               kFormatType[bitstream->format]);
     }
-    ok = SaveOutput(output_buffer, format, out_file);
+    ok = SaveOutput(output_buffer, format, out_file, quiet, verbose);
   } else {
     if (!quiet) {
       WFPRINTF(stderr, "File %s can be decoded ", (const W_CHAR*)in_file);
