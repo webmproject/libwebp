@@ -143,10 +143,14 @@ foreach(I_SIMD RANGE ${WEBP_SIMD_FLAGS_RANGE})
       endif()
     endif()
   else()
-    if(MSVC AND SIMD_ENABLE_FLAGS)
-      # The detection for SSE2/SSE4 support under MSVC is based on the compiler
-      # version so e.g., clang-cl will require flags to enable the assembly.
+    if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND SIMD_ENABLE_FLAGS)
+      # The detection for SSE2/SSE4/AVX2 support under MSVC is based on the
+      # compiler version, so older MSVC versions or builds with a forced /arch:
+      # flag still require the matching flag on SIMD files.
       list(GET SIMD_ENABLE_FLAGS ${I_SIMD} SIMD_COMPILE_FLAG)
+      if(NOT SIMD_COMPILE_FLAG)
+        set(SIMD_COMPILE_FLAG " ")
+      endif()
     else()
       set(SIMD_COMPILE_FLAG " ")
     endif()

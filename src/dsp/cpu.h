@@ -46,17 +46,17 @@
 //------------------------------------------------------------------------------
 // x86 defines.
 
-#if defined(_MSC_VER) && _MSC_VER > 1310 && \
+#if defined(_MSC_VER) && !defined(__clang__) && _MSC_VER > 1310 && \
     (defined(_M_X64) || defined(_M_IX86))
 #define WEBP_MSC_SSE2  // Visual C++ SSE2 targets
 #endif
 
-#if defined(_MSC_VER) && _MSC_VER >= 1500 && \
+#if defined(_MSC_VER) && !defined(__clang__) && _MSC_VER >= 1500 && \
     (defined(_M_X64) || defined(_M_IX86))
 #define WEBP_MSC_SSE41  // Visual C++ SSE4.1 targets
 #endif
 
-#if defined(_MSC_VER) && _MSC_VER >= 1700 && \
+#if defined(_MSC_VER) && !defined(__clang__) && _MSC_VER >= 1700 && \
     (defined(_M_X64) || defined(_M_IX86))
 #define WEBP_MSC_AVX2  // Visual C++ AVX2 targets
 #endif
@@ -90,6 +90,26 @@
 
 #if defined(WEBP_USE_AVX2) && !defined(WEBP_HAVE_AVX2)
 #define WEBP_HAVE_AVX2
+#endif
+
+// The !defined(__clang__) guards above fix GNU-driver clang targeting MSVC,
+// but also match clang-cl. Preserve the historical WEBP_HAVE_* defines when
+// targeting MSVC without config.h so non-CMake builds that pass
+// -msse4.1/-mavx2 (or /arch:*) only on SIMD files without defining
+// WEBP_HAVE_* on dispatcher translation units still call Init*(), while SIMD
+// files only compile intrinsics when built with the matching flags (and emit
+// empty stubs otherwise).
+#if defined(_MSC_VER) && defined(__clang__) && !defined(HAVE_CONFIG_H) && \
+    (defined(_M_X64) || defined(_M_IX86))
+#if _MSC_VER > 1310 && !defined(WEBP_HAVE_SSE2)
+#define WEBP_HAVE_SSE2
+#endif
+#if _MSC_VER >= 1500 && !defined(WEBP_HAVE_SSE41)
+#define WEBP_HAVE_SSE41
+#endif
+#if _MSC_VER >= 1700 && !defined(WEBP_HAVE_AVX2)
+#define WEBP_HAVE_AVX2
+#endif
 #endif
 
 #if defined(WEBP_MSC_AVX2) && _MSC_VER <= 1900
@@ -128,9 +148,10 @@ static WEBP_INLINE int _mm256_cvtsi256_si32(__m256i a) {
 // inclusion of arm64_neon.h; Visual Studio 2019 includes this file in
 // arm_neon.h. Compile errors were seen with Visual Studio 2019 16.4 with
 // vtbl4_u8(); a fix was made in 16.6.
-#if defined(_MSC_VER) &&                      \
-    ((_MSC_VER >= 1700 && defined(_M_ARM)) || \
-     (_MSC_VER >= 1926 && (defined(_M_ARM64) || defined(_M_ARM64EC))))
+#if defined(_MSC_VER) && !defined(__clang__) &&                           \
+    ((_MSC_VER >= 1700 && defined(_M_ARM)) ||                             \
+     (_MSC_VER >= 1926 && (defined(_M_ARM64) || defined(_M_ARM64EC)))) && \
+    (!defined(HAVE_CONFIG_H) || defined(WEBP_HAVE_NEON))
 #define WEBP_USE_NEON
 #define WEBP_USE_INTRINSICS
 #endif
