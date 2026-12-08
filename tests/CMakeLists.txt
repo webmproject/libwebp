@@ -264,19 +264,35 @@ add_webp_cc_test(test_rescaler_speed absl::flags absl::flags_parse absl::time)
 add_webp_cc_test(test_rgb_yuv_speed imagedec absl::flags absl::flags_parse
                  absl::time)
 
+add_webp_gtest(test_adv_dec absl::flags)
 add_webp_gtest(test_alpha_dithering absl::cleanup)
 add_webp_gtest(test_bits absl::flags absl::time)
 add_webp_gtest(test_dec_api)
 add_webp_gtest(test_dec_sse2 absl::flags)
 add_webp_gtest(test_decode_stride)
+add_webp_gtest(test_demux webpdemux absl::cleanup)
 add_webp_gtest(test_dsp_speed absl::flags absl::time)
+add_webp_gtest(test_enc imagedec absl::flags absl::str_format)
 add_webp_gtest(test_enc_all imagedec absl::flags absl::str_format)
+add_webp_gtest(test_enc_api imagedec)
 add_webp_gtest(test_file_utils imagedec absl::str_format)
 add_webp_gtest(test_filters absl::flags absl::time)
 add_webp_gtest(test_huffman)
+add_webp_gtest(test_idec absl::flags)
 add_webp_gtest(test_imagedec_api imagedec imageioutil absl::str_format)
+if(JPEG_FOUND)
+  add_webp_gtest(test_jpegdec imagedec)
+endif()
+add_webp_gtest(test_lossless absl::flags)
+add_webp_gtest(test_lossless_cruncher imagedec)
+add_webp_gtest(test_lossless_enc_dec imagedec)
 add_webp_gtest(test_lossless_enc_dsp)
 add_webp_gtest(test_lossless_transforms)
+add_webp_gtest(test_near_lossless_enc_dec imagedec)
+if(PNG_FOUND)
+  add_webp_gtest(test_lossless_alpha_cleanup imagedec)
+  add_webp_gtest(test_pngdec imagedec imageioutil)
+endif()
 add_webp_gtest(test_progress_hook imagedec)
 add_webp_gtest(test_rescaling imagedec absl::flags absl::str_format)
 add_webp_gtest(test_sharpyuv sharpyuv yuv absl::str_format)
@@ -288,9 +304,53 @@ add_webp_gtest(test_stdin exampleutil)
 if(WEBP_USE_THREAD)
   add_webp_gtest(test_thread absl::cleanup absl::synchronization)
 endif()
+if(TIFF_FOUND)
+  add_webp_gtest(test_tiffdec imagedec)
+endif()
+add_webp_gtest(test_vp8 absl::flags)
+add_webp_gtest(test_worker_interface absl::synchronization)
+
+add_executable(test_lossless_malloc test_lossless_malloc.cc
+                                    ${WEBP_UTILS_COMMON_SRCS}
+                                    ${WEBP_UTILS_DEC_SRCS})
+target_include_directories(
+  test_lossless_malloc PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
+                               ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/src)
+target_compile_definitions(test_lossless_malloc
+                           PRIVATE WEBP_MAX_ALLOCABLE_MEMORY=53000000)
+if(WEBP_ENABLE_FBOUNDS_SAFETY)
+  target_compile_options(test_lossless_malloc
+                         PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
+endif()
+target_link_libraries(
+  test_lossless_malloc PRIVATE webpdecode webpdspdecode ${WEBP_DEP_LIBRARIES}
+                               GTest::gtest GTest::gtest_main)
+add_test(NAME test_lossless_malloc COMMAND test_lossless_malloc)
+set_tests_properties(test_lossless_malloc PROPERTIES ENVIRONMENT
+                                                     "${WEBP_TEST_ENV}")
+
+if(WEBP_BUILD_EXTRAS)
+  add_webp_gtest(test_extras_api extras sharpyuv absl::flat_hash_set)
+endif()
 
 if(WEBP_BUILD_LIBWEBPMUX)
   add_webp_gtest(test_animcarryover imagedec libwebpmux webpdemux)
+  add_webp_gtest(test_mux libwebpmux webpdemux)
+  if(BUILD_SHARED_LIBS)
+    # test_animencoder calls internal WebPAnimEncoderRefineRect(), which is
+    # not exported from shared builds of libwebpmux.
+    add_webp_gtest(test_animencoder webpdemux)
+    target_sources(test_animencoder PRIVATE ${WEBP_MUX_SRCS})
+    if(WEBP_ENABLE_FBOUNDS_SAFETY)
+      target_compile_options(test_animencoder
+                             PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
+    endif()
+  else()
+    add_webp_gtest(test_animencoder libwebpmux webpdemux)
+  endif()
+  if(WEBP_BUILD_ANIM_UTILS)
+    add_webp_gtest(test_animdecoder anim_util webpdemux)
+  endif()
 endif()
 
 if(WEBP_BUILD_CWEBP)
@@ -316,16 +376,32 @@ if(WEBP_BUILD_DWEBP)
 endif()
 
 if(WEBP_BUILD_CWEBP AND WEBP_BUILD_DWEBP)
+  add_webp_sh_test(test_alpha)
   add_webp_sh_test(test_encode_all)
+  add_webp_sh_test(test_encode_webp)
   add_webp_sh_test(test_multi_instance_encode)
+  add_webp_sh_test(test_pnmdec)
+  add_webp_sh_test(test_sse2)
+  if(JPEG_FOUND AND WEBP_BUILD_WEBPMUX)
+    add_webp_sh_test(test_encode_jpg)
+  endif()
+  if(PNG_FOUND AND WEBP_BUILD_WEBPINFO AND WEBP_BUILD_WEBPMUX)
+    add_webp_sh_test(test_encode_png)
+  endif()
+  if(TIFF_FOUND)
+    add_webp_sh_test(test_encode_tiff)
+  endif()
 endif()
 
 if(WEBP_BUILD_DWEBP)
+  add_webp_sh_test(test_decode_lossless)
+  add_webp_sh_test(test_decode_webp)
   add_webp_sh_test(test_multi_instance_decode)
 endif()
 
 if(WEBP_BUILD_EXTRAS AND WEBP_BUILD_CWEBP AND WEBP_BUILD_DWEBP)
   add_webp_sh_test(test_cruncher)
+  add_webp_sh_test(test_encode)
   add_webp_sh_test(test_encode_near_lossless)
   add_webp_sh_test(test_extras)
   if(PNG_FOUND)
@@ -333,17 +409,44 @@ if(WEBP_BUILD_EXTRAS AND WEBP_BUILD_CWEBP AND WEBP_BUILD_DWEBP)
   endif()
 endif()
 
-if(TARGET vwebp AND TARGET vwebp_sdl)
-  add_webp_sh_test(test_vwebp)
+if(WEBP_BUILD_WEBPINFO)
+  add_webp_sh_test(test_webpinfo)
 endif()
 
-if(WEBP_BUILD_EXTRAS
-   AND WEBP_BUILD_ANIM_UTILS
+if(WEBP_BUILD_WEBPMUX)
+  add_webp_sh_test(test_webpmux)
+endif()
+
+if(WEBP_BUILD_IMG2WEBP
+   AND WEBP_BUILD_CWEBP
+   AND WEBP_BUILD_DWEBP
+   AND WEBP_BUILD_WEBPMUX)
+  add_webp_sh_test(test_img2webp)
+endif()
+
+if(WEBP_BUILD_ANIM_UTILS)
+  add_webp_sh_test(test_anim_dump)
+endif()
+
+if(WEBP_BUILD_ANIM_UTILS AND WEBP_BUILD_GIF2WEBP)
+  add_webp_sh_test(test_anim_diff)
+  if(WEBP_BUILD_WEBPMUX)
+    add_webp_sh_test(test_gif2webp_options)
+  endif()
+endif()
+
+if(PNG_FOUND
+   AND WEBP_BUILD_CWEBP
+   AND WEBP_BUILD_DWEBP
    AND WEBP_BUILD_WEBPINFO
    AND WEBP_BUILD_WEBPMUX
    AND WEBP_BUILD_GIF2WEBP
+   AND WEBP_BUILD_ANIM_UTILS
    AND WEBP_BUILD_IMG2WEBP
-   AND WEBP_BUILD_CWEBP
-   AND WEBP_BUILD_DWEBP)
+   AND WEBP_BUILD_EXTRAS)
   add_webp_sh_test(test_unicode)
+endif()
+
+if(TARGET vwebp AND TARGET vwebp_sdl)
+  add_webp_sh_test(test_vwebp)
 endif()

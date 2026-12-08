@@ -138,7 +138,7 @@ check_against_reference() {
   if [[ -n "${3:-}" ]]; then
     read -r -a extra_flags <<< "$3"
   fi
-  "${DEC}" "${extra_flags[@]}" -o "${TEST_TMPDIR}/tmp_file" -- "$1"
+  "${DEC}" -o "${TEST_TMPDIR}/tmp_file" "${extra_flags[@]}" -- "$1"
   diff -- "${TEST_TMPDIR}/tmp_file" "$2" || exit 1
 }
 
@@ -155,7 +155,7 @@ check_against_reference() {
 check_against_pam_reference() {
   for webp_file in "$@"; do
     local base_name="${webp_file%.webp}"
-    "${DEC}" -pam -o "${TEST_TMPDIR}/tmp.pam" -- "${webp_file}"
+    "${DEC}" -o "${TEST_TMPDIR}/tmp.pam" -pam -- "${webp_file}"
     diff -- "${TEST_TMPDIR}/tmp.pam" "${base_name}.pam" || exit 1
   done
 }

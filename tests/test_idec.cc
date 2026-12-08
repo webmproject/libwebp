@@ -1,0 +1,842 @@
+// Copyright 2011 Google Inc.
+//
+// Use of this source code is governed by a BSD-style license
+// that can be found in the COPYING file in the root of the source
+// tree. An additional intellectual property rights grant can be found
+// in the file PATENTS. All contributing project authors may
+// be found in the AUTHORS file in the root of the source tree.
+// -----------------------------------------------------------------------------
+//
+// Author: somnath@google.com (Somnath Banerjee)
+//
+// Test incremental decoding of WebP
+
+#include "tests/test_idec.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "absl/flags/flag.h"
+#include "absl/log/check.h"
+#include "absl/random/random.h"
+#include "gtest/gtest.h"
+#include "src/dec/vp8_dec.h"
+#include "src/dec/webpi_dec.h"
+#include "src/webp/decode.h"
+#include "src/webp/encode.h"
+#include "src/webp/types.h"
+#include "tests/file_utils.h"
+#include "tests/test_utils.h"
+
+using testing::ReadTestFileToStringOrDie;
+
+ABSL_FLAG(int32_t, num_trial, 8,
+          "Number of trials to do incremental decoding by varying buffer size");
+ABSL_FLAG(int32_t, min_len, 1,
+          "Minimum length of the buffer to be decoded next");
+ABSL_FLAG(int32_t, max_len, 8,
+          "Maximum length of the buffer to be decoded next");
+
+//-----------------------------------------------------------------------------
+
+TEST_P(TestIDecode, TestWebPIDecode) {
+  RunIDecodeTest(GetParam(), absl::GetFlag(FLAGS_num_trial),
+                 absl::GetFlag(FLAGS_min_len), absl::GetFlag(FLAGS_max_len));
+}
+
+INSTANTIATE_TEST_SUITE_P(TestIDecodeInstantiation, TestIDecode,
+                         ::testing::Values("examples/test.webp",
+                                           "icc_xmp_ex.webp"));
+
+TEST(IDecTest, TestIDecodeProgress) {
+  static constexpr IDecProgressTestCase kCases[] = {
+      {"icc_xmp_ex.webp", 3947},
+  };
+  RunIDecProgressTests(kCases, std::size(kCases));
+}
+
+//-----------------------------------------------------------------------------
+
+TEST(IDecTest, TestDecodeMix) {
+  for (const char* image : {"examples/test.webp", "icc_xmp_ex.webp",
+                            "lossy_extreme_probabilities.webp"}) {
+    RunDecodeMixTest(image);
+  }
+}
+
+//-----------------------------------------------------------------------------
+// Test WebPISetIOHooks
+
+namespace {
+
+const size_t kMemorySize = 137;
+typedef struct {
+  int test_counter;
+  uint8_t* memory;
+} TestOpaque;
+
+int block_put(const VP8Io* io) {
+  TestOpaque* const opaque = reinterpret_cast<TestOpaque*>(io->opaque);
+  opaque->memory[opaque->test_counter % kMemorySize] = 1;
+  opaque->test_counter++;
+  return 1;
+}
+
+int block_failing_put(const VP8Io* io) {
+  TestOpaque* const opaque = reinterpret_cast<TestOpaque*>(io->opaque);
+  return (opaque->test_counter != 0);  // fail if test_counter is zero
+}
+
+int block_setup(VP8Io* io) {
+  TestOpaque* const opaque = reinterpret_cast<TestOpaque*>(io->opaque);
+  opaque->test_counter = 0x0aaaaaaa;
+  opaque->memory = new uint8_t[kMemorySize];
+  return 1;
+}
+
+uint8_t* const kDummyPtr =
+    reinterpret_cast<uint8_t*>(reinterpret_cast<void*>(0x1234));
+
+int block_failing_setup(VP8Io* io) {
+  TestOpaque* const opaque = reinterpret_cast<TestOpaque*>(io->opaque);
+  opaque->test_counter = 3;
+  opaque->memory = kDummyPtr;
+  return 0;  // fail
+}
+
+void block_teardown(const VP8Io* io) {
+  TestOpaque* const opaque = reinterpret_cast<TestOpaque*>(io->opaque);
+  CHECK_NE(opaque->test_counter, -1);
+  CHECK(opaque->memory != NULL);
+  opaque->test_counter = -1;
+  delete[] opaque->memory;
+  opaque->memory = NULL;
+}
+
+}  // namespace
+
+TEST(IDecTest, TestCustomIOHooks) {
+  std::string out;
+  ReadTestFileToStringOrDie("examples/test.webp", &out);
+
+  const int webp_size = out.size();
+  const int half = webp_size / 2;
+  const uint8_t* webp_data = reinterpret_cast<const uint8_t*>(out.data());
+
+  TestOpaque opaque;
+  opaque.test_counter = -2;
+  opaque.memory = NULL;
+
+  WebPDecBuffer buffer;
+  CHECK(WebPInitDecBuffer(&buffer));
+  buffer.colorspace = MODE_YUV;
+  WebPIDecoder* idec = WebPINewDecoder(&buffer);
+  ASSERT_TRUE(idec != NULL);
+
+  EXPECT_EQ(0, WebPISetIOHooks(NULL, block_put, block_setup, block_teardown,
+                               reinterpret_cast<void*>(&opaque)));
+  EXPECT_EQ(1, WebPISetIOHooks(idec, NULL, NULL, NULL, NULL));
+  EXPECT_EQ(1, WebPISetIOHooks(idec, block_put, NULL, NULL, NULL));
+  EXPECT_EQ(1, WebPISetIOHooks(idec, block_put, block_setup, block_teardown,
+                               reinterpret_cast<void*>(&opaque)));
+  EXPECT_EQ(-2, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory == NULL);
+  EXPECT_EQ(VP8_STATUS_SUSPENDED, WebPIAppend(idec, webp_data, half));
+  EXPECT_LT(0x0aaaaaaa, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory != NULL);
+  EXPECT_EQ(0, WebPISetIOHooks(idec, block_put, block_setup, block_teardown,
+                               reinterpret_cast<void*>(&opaque)));
+  EXPECT_EQ(VP8_STATUS_OK,
+            WebPIAppend(idec, webp_data + half, webp_size - half));
+  EXPECT_EQ(-1, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory == NULL);
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&buffer);
+}
+
+TEST(IDecTest, TestCustomIOFail) {
+  std::string out;
+  ReadTestFileToStringOrDie("examples/test.webp", &out);
+
+  const int webp_size = out.size();
+  const uint8_t* webp_data = reinterpret_cast<const uint8_t*>(out.data());
+
+  TestOpaque opaque;
+  opaque.test_counter = -2;
+  opaque.memory = NULL;
+
+  WebPDecBuffer buffer;
+  CHECK(WebPInitDecBuffer(&buffer));
+  buffer.colorspace = MODE_YUV;
+  WebPIDecoder* idec = WebPINewDecoder(&buffer);
+  ASSERT_TRUE(idec != NULL);
+  EXPECT_EQ(
+      1, WebPISetIOHooks(idec, block_failing_put, block_setup, block_teardown,
+                         reinterpret_cast<void*>(&opaque)));
+  EXPECT_EQ(-2, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory == NULL);
+  EXPECT_EQ(VP8_STATUS_SUSPENDED, WebPIUpdate(idec, webp_data, webp_size / 2));
+  opaque.test_counter = 0;  // will make the next call abort
+  EXPECT_EQ(VP8_STATUS_USER_ABORT, WebPIUpdate(idec, webp_data, webp_size));
+  EXPECT_EQ(-1, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory == NULL);
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&buffer);
+}
+
+TEST(IDecTest, TestCustomIOFailSetup) {
+  std::string out;
+  ReadTestFileToStringOrDie("examples/test.webp", &out);
+
+  const int webp_size = out.size();
+  const uint8_t* webp_data = reinterpret_cast<const uint8_t*>(out.data());
+
+  TestOpaque opaque;
+  opaque.test_counter = -2;
+  opaque.memory = NULL;
+
+  WebPDecBuffer buffer;
+  CHECK(WebPInitDecBuffer(&buffer));
+  buffer.colorspace = MODE_YUV;
+  WebPIDecoder* idec = WebPINewDecoder(&buffer);
+  ASSERT_TRUE(idec != NULL);
+  EXPECT_EQ(
+      1, WebPISetIOHooks(idec, block_put, block_failing_setup, block_teardown,
+                         reinterpret_cast<void*>(&opaque)));
+  EXPECT_EQ(-2, opaque.test_counter);
+  EXPECT_TRUE(opaque.memory == NULL);
+  EXPECT_EQ(VP8_STATUS_INVALID_PARAM, WebPIUpdate(idec, webp_data, webp_size));
+  EXPECT_EQ(3, opaque.test_counter);
+  EXPECT_EQ(opaque.memory, kDummyPtr);
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&buffer);
+}
+
+//-----------------------------------------------------------------------------
+// Null pointers checks
+
+TEST(IDecTest, TestNullPointers) {
+  const uint32_t kDataSize = 5000;
+  uint8_t data[kDataSize];
+
+  // Generate a random image
+  absl::BitGen rand_r;
+  for (int i = 0; i < kDataSize; i++) {
+    data[i] = absl::Uniform<int32_t>(rand_r, 0, 256);
+  }
+
+  WebPDecBuffer buffer;
+  CHECK(WebPInitDecBuffer(&buffer));
+  buffer.colorspace = MODE_RGB;
+  WebPIDecoder* const idec = WebPINewDecoder(&buffer);
+  ASSERT_TRUE(idec != NULL);
+  EXPECT_EQ(WebPIAppend(NULL, data, kDataSize), VP8_STATUS_INVALID_PARAM);
+  EXPECT_EQ(WebPIUpdate(NULL, data, kDataSize), VP8_STATUS_INVALID_PARAM);
+
+  EXPECT_EQ(WebPIAppend(idec, NULL, 0), VP8_STATUS_INVALID_PARAM);
+  EXPECT_EQ(WebPIUpdate(idec, NULL, 0), VP8_STATUS_INVALID_PARAM);
+
+  EXPECT_EQ(WebPIAppend(idec, NULL, 1), VP8_STATUS_INVALID_PARAM);
+  EXPECT_EQ(WebPIUpdate(idec, NULL, 50), VP8_STATUS_INVALID_PARAM);
+
+  EXPECT_EQ(WebPIAppend(idec, data, kDataSize), VP8_STATUS_BITSTREAM_ERROR);
+
+  WebPDecoderConfig config;
+  CHECK(WebPInitDecoderConfig(&config));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(data, kDataSize, NULL)));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(data, 0, &config)));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(NULL, kDataSize, &config)));
+
+  // It's ok to create WebPIDecoder with NULL output buffer.
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPINewRGB(MODE_RGBA, NULL, 0, 0)));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(
+      WebPINewYUVA(NULL, 0, 0, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0)));
+  // deprecated function. TODO(skal): remove later.
+  EXPECT_NO_FATAL_FAILURE(
+      WebPIDelete(WebPINewYUV(NULL, 0, 0, NULL, 0, 0, NULL, 0, 0)));
+
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(NULL));
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&buffer);
+
+  // Test bad parameter passing. Use a heap allocation to avoid
+  // -fsanitize=bounds checks on a stack allocation.
+  auto dummy = std::make_unique<uint8_t[]>(8);
+  uint8_t* const tmp =
+      dummy.get() + 7;  // Invalid address. Shouldn't be accessed.
+  CHECK(WebPINewRGB(MODE_YUV, NULL, 0, 0) == NULL);
+  CHECK(WebPINewRGB(MODE_YUVA, NULL, 0, 0) == NULL);
+  CHECK(WebPINewRGB(MODE_RGBA, tmp, 0, 10) == NULL);
+  CHECK(WebPINewRGB(MODE_RGBA, tmp, 10, 0) == NULL);
+
+  CHECK(WebPINewYUVA(tmp, 0, 1, tmp, 1, 1, tmp, 1, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 0, tmp, 1, 1, tmp, 1, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 0, 1, tmp, 1, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 0, tmp, 1, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 1, tmp, 0, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 1, tmp, 1, 0, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 1, tmp, 1, 1, tmp, 0, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 1, tmp, 1, 1, tmp, 1, 0) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, NULL, 0, 0, tmp, 1, 1, tmp, 1, 1) == NULL);
+  CHECK(WebPINewYUVA(tmp, 1, 1, tmp, 1, 1, NULL, 0, 0, tmp, 1, 1) == NULL);
+}
+
+//-----------------------------------------------------------------------------
+// Test volatile output buffer
+
+TEST_P(TestVolatileBuffer, TestVolatileOutput) {
+  RunVolatileOutputTest(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(TestVolatileBufferInstantiation, TestVolatileBuffer,
+                         ::testing::Values("lossy_alpha1.webp",
+                                           "lossless_vec_1_0.webp",
+                                           "small_31x13.webp",
+                                           "very_short.webp",
+                                           "vp80-04-partitions-1404.webp"));
+
+//-----------------------------------------------------------------------------
+// Make sure there is no memleak on partial decode.
+
+TEST(VP8, TestPartialDecode) {
+  // See this bug for context: crbug.com/293043
+  TestPartialDecode("examples/test.webp");
+  TestPartialDecode("lossy_alpha1.webp");
+  TestPartialDecode("lossless_vec_2_0.webp");
+}
+
+class TestSlowOutput : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(TestSlowOutput, TestSlowOutputDecode) {
+  std::string webp;
+  ReadTestFileToStringOrDie(GetParam(), &webp);
+  const uint8_t* const data = reinterpret_cast<const uint8_t*>(webp.data());
+  static const WEBP_CSP_MODE kModes[] = {
+      MODE_RGBA, MODE_BGR,  MODE_RGBA_4444, MODE_RGB_565,
+      MODE_rgbA, MODE_bgrA, MODE_Argb,      MODE_rgbA_4444};
+
+  for (auto mode : kModes) {
+    WebPDecoderConfig config;
+    CHECK(WebPInitDecoderConfig(&config));
+    config.output.colorspace = mode;
+    EXPECT_TRUE(WebPValidateDecoderConfig(&config));
+    EXPECT_EQ(WebPDecode(data, webp.size(), &config), VP8_STATUS_OK);
+
+    WebPDecBuffer ref;
+    WebPGrabDecBuffer(&config.output, &ref);
+
+    // Emulate a 'slow' external buffer.
+    WebPDecBuffer slow_buf;
+    CHECK(WebPInitDecBuffer(&slow_buf));
+    slow_buf.colorspace = mode;
+    EXPECT_EQ(WebPAllocateDecBuffer(ref.width, ref.height, nullptr, &slow_buf),
+              VP8_STATUS_OK);
+
+    for (int api = 0; api <= 2; ++api) {
+      WebPCopyDecBuffer(&slow_buf, &config.output);
+      config.output.is_external_memory = 2;
+      WebPIDecoder* idec;
+      if (api == 0) {
+        idec = WebPINewDecoder(&slow_buf);
+      } else if (api == 1) {
+        idec = WebPIDecode(data, webp.size(), &config);
+      } else {
+        idec = WebPIDecode(nullptr, 0, &config);
+      }
+      ASSERT_TRUE(idec != nullptr);
+      for (int percent = 10; percent <= 100; percent += 10) {
+        const size_t partial_size = percent * webp.size() / 100;
+        VP8StatusCode st = WebPIUpdate(idec, data, partial_size);
+        ASSERT_EQ(percent >= 100 ? VP8_STATUS_OK : VP8_STATUS_SUSPENDED, st)
+            << "Decode status " << st << " position " << partial_size
+            << " percent " << percent;
+        int last_y = 0x1234567;
+        int w, h, stride;
+        if (WebPIsRGBMode(mode)) {
+          uint8_t* const ptr = WebPIDecGetRGB(idec, &last_y, &w, &h, &stride);
+          if (ptr == nullptr) {
+            CHECK_EQ(last_y, 0x1234567);
+          } else {
+            if (st == VP8_STATUS_SUSPENDED) {
+              CHECK_LE(last_y, ref.height);
+            } else {
+              CHECK_EQ(last_y, ref.height);
+              const WebPRGBABuffer& out_buf = slow_buf.u.RGBA;
+              const WebPRGBABuffer& ref_buf = ref.u.RGBA;
+              CHECK_EQ(ptr, slow_buf.u.RGBA.rgba);
+              CHECK_EQ(w, ref.width);
+              CHECK_EQ(h, ref.height);
+              CHECK_EQ(stride, slow_buf.u.RGBA.stride);
+              for (int y = 0; y < ref.height; ++y) {
+                CHECK(!memcmp(out_buf.rgba + y * out_buf.stride,
+                              ref_buf.rgba + y * ref_buf.stride,
+                              ref.width * kModeBpp[mode]))
+                    << "Incremental decoding error at line " << y << " / "
+                    << ref.height;
+              }
+            }
+            CHECK_EQ(ptr, slow_buf.u.RGBA.rgba);
+          }
+        }
+      }
+      WebPIDelete(idec);
+    }
+    // Try non-incremental decoding too, with external_memory = 2.
+    WebPCopyDecBuffer(&slow_buf, &config.output);
+    config.output.is_external_memory = 2;
+    CHECK_EQ(WebPDecode(data, webp.size(), &config), VP8_STATUS_OK);
+    if (WebPIsRGBMode(mode)) {
+      const WebPRGBABuffer& out_buf = slow_buf.u.RGBA;
+      const WebPRGBABuffer& ref_buf = ref.u.RGBA;
+      for (int y = 0; y < ref.height; ++y) {
+        CHECK(!memcmp(out_buf.rgba + y * out_buf.stride,
+                      ref_buf.rgba + y * ref_buf.stride,
+                      ref.width * kModeBpp[mode]))
+            << "Decoding error at line " << y;
+      }
+    }
+    WebPFreeDecBuffer(&config.output);
+    WebPFreeDecBuffer(&ref);
+    WebPFreeDecBuffer(&slow_buf);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(TestSlowOutputInstantiation, TestSlowOutput,
+                         ::testing::Values("lossless_vec_1_0.webp",
+                                           "lossless_vec_2_0.webp",
+                                           "lossy_alpha1.webp",
+                                           "examples/test.webp",
+                                           "icc_xmp_ex.webp"));
+
+TEST(IDecTest, GetRGBReturnsNullInErrorState) {
+  const uint8_t bad_webp[] = {'R', 'I', 'F', 'F', 12,  0,   0,   0,
+                              'W', 'E', 'B', 'P', 'V', 'P', '8', 'L',
+                              4,   0,   0,   0,   0,   0,   0,   0};
+  WebPIDecoder* const idec = WebPINewRGB(MODE_RGBA, NULL, 0, 0);
+  ASSERT_NE(idec, nullptr);
+  EXPECT_EQ(VP8_STATUS_BITSTREAM_ERROR,
+            WebPIUpdate(idec, bad_webp, sizeof(bad_webp)));
+  int last_y = -1, width = -1, height = -1, stride = -1;
+  EXPECT_EQ(nullptr, WebPIDecGetRGB(idec, &last_y, &width, &height, &stride));
+  EXPECT_EQ(nullptr, WebPIDecodedArea(idec, NULL, NULL, NULL, NULL));
+  WebPIDelete(idec);
+}
+
+TEST(IDecTest, TruncatedNonLastPartitionReturnsBitstreamError) {
+  std::string webp;
+  ReadTestFileToStringOrDie("vp80-04-partitions-1404.webp", &webp);
+  ASSERT_GT(webp.size(), 33u);
+
+  uint8_t* const data = reinterpret_cast<uint8_t*>(webp.data());
+  // Frame tag starts at byte 20 (after 12-byte RIFF header and 8-byte VP8 chunk
+  // header); partition #0 starts at byte 30 (after 10-byte VP8 frame header).
+  const uint32_t bits = data[20] | (data[21] << 8) | (data[22] << 16);
+  const uint32_t part0_length = bits >> 5;
+  const size_t part_size_offset = 30 + part0_length;
+  ASSERT_LE(part_size_offset + 3, webp.size());
+  // Set the 24-bit size of the first token partition (non-last partition) to 0
+  // so VP8DecodeMB hits EOF on partition 0 during DecodeRemaining.
+  data[part_size_offset + 0] = 0;
+  data[part_size_offset + 1] = 0;
+  data[part_size_offset + 2] = 0;
+
+  WebPIDecoder* const idec = WebPINewRGB(MODE_RGBA, NULL, 0, 0);
+  ASSERT_NE(idec, nullptr);
+  EXPECT_EQ(VP8_STATUS_BITSTREAM_ERROR, WebPIUpdate(idec, data, webp.size()));
+  WebPIDelete(idec);
+}
+
+TEST(IDecTest, Buganizer574243267) {
+  static constexpr uint8_t kData[81] = {
+      0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x81, 0x0e, 0x80, 0x30, 0xff,
+      0x41, 0x20, 0x00, 0x00, 0xa6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0x02, 0xff, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0x09, 0xea, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x6b, 0x2a, 0x25, 0x20, 0x45,
+  };
+  WebPDecoderConfig config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&config));
+  config.output.colorspace = MODE_RGB;
+  config.options.use_scaling = 1;
+  config.options.scaled_width = 1;
+  config.options.scaled_height = 1;
+
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+  ASSERT_NE(idec, nullptr);
+  const uint8_t* ptr = kData;
+  size_t step = 2;
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  while (status == VP8_STATUS_SUSPENDED && ptr < kData + sizeof(kData)) {
+    const size_t n = std::min<size_t>(step, kData + sizeof(kData) - ptr);
+    status = WebPIAppend(idec, ptr, n);
+    ptr += n;
+    step *= 2;
+  }
+  WebPIDelete(idec);
+  EXPECT_EQ(status, VP8_STATUS_BITSTREAM_ERROR);
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ref_config.options = config.options;
+  ref_config.output.colorspace = config.output.colorspace;
+  EXPECT_EQ(WebPDecode(kData, sizeof(kData), &ref_config),
+            VP8_STATUS_BITSTREAM_ERROR);
+  WebPFreeDecBuffer(&config.output);
+  WebPFreeDecBuffer(&ref_config.output);
+}
+
+TEST(IDecTest, Buganizer579214225) {
+  // 1. Headerless raw VP8L (112 bytes, 7x41) and RIFF-wrapped equivalent.
+  static constexpr uint8_t kRawVp8l[112] = {
+      0x2f, 0x06, 0x00, 0x0a, 0x00, 0xff, 0x30, 0xff, 0xff, 0x5b, 0xef, 0x49,
+      0x46, 0x46, 0xfc, 0xff, 0xff, 0x00, 0x00, 0x01, 0x2f, 0xb9, 0x46, 0x3e,
+      0x3e, 0x3e, 0x3e, 0x5a, 0x49, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x11, 0x46, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x49, 0x46, 0x01, 0x2f, 0x06,
+      0x10, 0x00, 0x00, 0xff, 0x32, 0xff, 0xff, 0xff, 0xff, 0x49, 0x46, 0x46,
+      0xbc, 0x27, 0xff, 0x00, 0x00, 0x46, 0xff, 0x00, 0x00, 0x00, 0xf7, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd, 0xff, 0xe1, 0x50,
+      0x41, 0x4c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0x00, 0x00,
+  };
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ASSERT_EQ(WebPDecode(kRawVp8l, sizeof(kRawVp8l), &ref_config), VP8_STATUS_OK);
+
+  // Chunked WebPIAppend(48, 64), 1-byte WebPIAppend, and WebPIUpdate must
+  // suspend on incomplete prefixes and decode to the exact same output.
+  {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    EXPECT_EQ(WebPIAppend(idec, kRawVp8l, 48), VP8_STATUS_SUSPENDED);
+    EXPECT_EQ(WebPIAppend(idec, kRawVp8l + 48, sizeof(kRawVp8l) - 48),
+              VP8_STATUS_OK);
+    ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
+    EXPECT_EQ(
+        std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
+                    config.output.u.RGBA.size),
+        0);
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+  for (bool use_update : {false, true}) {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    for (size_t i = 0; i < sizeof(kRawVp8l); ++i) {
+      status = use_update ? WebPIUpdate(idec, kRawVp8l, i + 1)
+                          : WebPIAppend(idec, kRawVp8l + i, 1);
+      if (i + 1 < sizeof(kRawVp8l)) {
+        ASSERT_TRUE(status == VP8_STATUS_SUSPENDED || status == VP8_STATUS_OK)
+            << "i=" << i << " use_update=" << use_update;
+      }
+      if (status != VP8_STATUS_SUSPENDED) break;
+    }
+    EXPECT_EQ(status, VP8_STATUS_OK);
+    ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
+    EXPECT_EQ(
+        std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
+                    config.output.u.RGBA.size),
+        0);
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+  WebPFreeDecBuffer(&ref_config.output);
+
+  // 2. "VP8L" chunk whose declared size (39) is smaller than its bitstream
+  // (112) must fail in both one-shot and incremental decoding, while suspending
+  // before 39 payload bytes arrive.
+  std::vector<uint8_t> short_chunk = {'V', 'P', '8', 'L', 39, 0, 0, 0};
+  short_chunk.insert(short_chunk.end(), std::begin(kRawVp8l),
+                     std::end(kRawVp8l));
+  {
+    WebPDecoderConfig one_shot;
+    ASSERT_TRUE(WebPInitDecoderConfig(&one_shot));
+    EXPECT_EQ(WebPDecode(short_chunk.data(), short_chunk.size(), &one_shot),
+              VP8_STATUS_BITSTREAM_ERROR);
+    WebPFreeDecBuffer(&one_shot.output);
+  }
+  for (bool use_update : {false, true}) {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    const size_t kSteps[] = {26, 19, 1, 2};
+    size_t pos = 0;
+    for (size_t step : kSteps) {
+      const VP8StatusCode s =
+          use_update ? WebPIUpdate(idec, short_chunk.data(), pos + step)
+                     : WebPIAppend(idec, short_chunk.data() + pos, step);
+      pos += step;
+      if (pos < 8 + 39) {
+        EXPECT_EQ(s, VP8_STATUS_SUSPENDED) << "pos=" << pos;
+      } else {
+        EXPECT_EQ(s, VP8_STATUS_BITSTREAM_ERROR) << "pos=" << pos;
+      }
+    }
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+}
+
+// Partition #0 is 7 bytes here, so VP8GetHeaders() prefetches all of its
+// remaining intra-mode bits into dec->br.value (leaving br->buf == br->buf_end,
+// i.e. part_size == 0 in CopyParts0Data()).
+TEST(IDecTest, IncrementalPrefetchedPartition0) {
+  static constexpr uint8_t kWebP[] = {
+      'R',  'I',  'F',  'F',  0x22, 0x00, 0x00, 0x00, 'W',  'E', 'B',  //
+      'P',  'V',  'P',  '8',  ' ',  0x16, 0x00, 0x00, 0x00,            //
+      0xf0, 0x00, 0x00,                          // keyframe, part0_len=7
+      0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00,  // 1x1 dimensions
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0xc0,  // 7-byte partition #0
+      0x00, 0x00, 0x00, 0x00, 0x00,              // token partition
+  };
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ASSERT_EQ(WebPDecode(kWebP, sizeof(kWebP), &ref_config), VP8_STATUS_OK);
+
+  for (bool use_update : {false, true}) {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    for (size_t i = 0; i < sizeof(kWebP) && status == VP8_STATUS_SUSPENDED;
+         ++i) {
+      status = use_update ? WebPIUpdate(idec, kWebP, i + 1)
+                          : WebPIAppend(idec, kWebP + i, 1);
+    }
+    EXPECT_EQ(status, VP8_STATUS_OK);
+    if (status == VP8_STATUS_OK) {
+      ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
+      EXPECT_EQ(
+          std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
+                      config.output.u.RGBA.size),
+          0);
+    }
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+  WebPFreeDecBuffer(&ref_config.output);
+}
+
+// When a backward reference jumps across next_sync_row (row 8) to row 15,
+// SaveState() runs at row 15 and sets next_sync_row = 23. Once row 15 finishes,
+// ProcessRows(dec, 16, 1) advances dec->last_row to 16, leaving
+// dec->saved_last_pixel (15 * width) < dec->last_row * width (16 * width) while
+// row (16) < next_sync_row (23). Incremental decoding must checkpoint at row 16
+// before suspending so RestoreState() never rewinds dec->last_pixel behind
+// dec->last_row * width.
+TEST(IDecTest, LosslessIncrementalBackwardRefCrossesSyncRow) {
+  constexpr int kWidth = 16;
+  constexpr int kHeight = 32;
+  std::vector<uint8_t> rgba(kWidth * kHeight * 4);
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kWidth; ++x) {
+      const size_t i = 4u * (y * kWidth + x);
+      if (y >= 6 && y <= 14) {
+        // Rows 6..14 are identical so a single backward reference jumps from
+        // row 6 across row 8 (next_sync_row) to row 15.
+        rgba[i + 0] = 0x11;
+        rgba[i + 1] = 0x22;
+        rgba[i + 2] = 0x33;
+        rgba[i + 3] = 0xff;
+      } else {
+        const uint32_t v = (y * 131u + x * 17u) ^ (y * x * 29u);
+        rgba[i + 0] = static_cast<uint8_t>(v & 0xff);
+        rgba[i + 1] = static_cast<uint8_t>((v >> 3) ^ (x * 43));
+        rgba[i + 2] = static_cast<uint8_t>((v >> 6) ^ (y * 59));
+        rgba[i + 3] = 0xff;
+      }
+    }
+  }
+
+  uint8_t* encoded = nullptr;
+  const size_t encoded_size = WebPEncodeLosslessRGBA(
+      rgba.data(), kWidth, kHeight, kWidth * 4, &encoded);
+  ASSERT_NE(encoded, nullptr);
+  ASSERT_GT(encoded_size, 0u);
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ref_config.output.colorspace = MODE_RGBA;
+  ASSERT_EQ(WebPDecode(encoded, encoded_size, &ref_config), VP8_STATUS_OK);
+
+  WebPDecoderConfig config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&config));
+  config.output.colorspace = MODE_RGBA;
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+  ASSERT_NE(idec, nullptr);
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  for (size_t i = 0; i < encoded_size && status == VP8_STATUS_SUSPENDED; ++i) {
+    status = WebPIAppend(idec, encoded + i, 1);
+  }
+  ASSERT_EQ(status, VP8_STATUS_OK);
+  ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
+  EXPECT_EQ(
+      std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
+                  config.output.u.RGBA.size),
+      0);
+
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&config.output);
+  WebPFreeDecBuffer(&ref_config.output);
+  WebPFree(encoded);
+}
+
+// When VP8ProcessRow() fails due to a corrupt ALPH chunk (rather than an
+// io->put() callback aborting), incremental decoding must propagate dec->status
+// (VP8_STATUS_BITSTREAM_ERROR) instead of reporting VP8_STATUS_USER_ABORT.
+TEST(IDecTest, IncrementalCorruptAlphaPropagatesStatus) {
+  constexpr int kWidth = 32;
+  constexpr int kHeight = 32;
+  std::vector<uint8_t> rgba(kWidth * kHeight * 4, 128);
+  uint8_t* encoded = nullptr;
+  const size_t encoded_size =
+      WebPEncodeRGBA(rgba.data(), kWidth, kHeight, kWidth * 4, 75.f, &encoded);
+  ASSERT_NE(encoded, nullptr);
+  ASSERT_GT(encoded_size, 38u);
+
+  std::vector<uint8_t> corrupted(encoded, encoded + encoded_size);
+  WebPFree(encoded);
+
+  // Locate the ALPH chunk payload and set reserved header bits (0xc0).
+  size_t pos = 12;
+  bool found_alph = false;
+  while (pos + 8 <= corrupted.size()) {
+    const uint32_t chunk_size = corrupted[pos + 4] |
+                                (uint32_t{corrupted[pos + 5]} << 8) |
+                                (uint32_t{corrupted[pos + 6]} << 16) |
+                                (uint32_t{corrupted[pos + 7]} << 24);
+    if (std::memcmp(&corrupted[pos], "ALPH", 4) == 0 &&
+        pos + 8 < corrupted.size()) {
+      corrupted[pos + 8] |= 0xc0;
+      found_alph = true;
+      break;
+    }
+    pos += 8 + chunk_size + (chunk_size & 1);
+  }
+  ASSERT_TRUE(found_alph);
+
+  for (int use_threads : {0, 1}) {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    config.output.colorspace = MODE_RGBA;
+    config.options.use_threads = use_threads;
+
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    size_t offset = 0;
+    while (offset < corrupted.size() && status == VP8_STATUS_SUSPENDED) {
+      const size_t chunk = std::min<size_t>(64, corrupted.size() - offset);
+      status = WebPIAppend(idec, corrupted.data() + offset, chunk);
+      offset += chunk;
+    }
+    EXPECT_EQ(status, VP8_STATUS_BITSTREAM_ERROR);
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+}
+
+// Verifies that ReadHuffmanCodeLengths() checks VP8LIsEndOfStream(br) and
+// synchronizes br->eos after advancing br->bit_pos via VP8LSetBitPos().
+TEST(IDecTest, LosslessReadHuffmanCodeLengthsEos) {
+  // 1. Invalid 1x1 VP8L with 4 simple 1-symbol pixel trees and a 3-symbol
+  // normal DIST tree whose final 1-bit code-length symbol sits at payload byte
+  // 14 bit 0 (incomplete Huffman tree in the full stream, previously accepted
+  // incrementally via wrapped bit 0 when truncated to a 14-byte prefix).
+  static constexpr uint8_t kInvalidWebp[] = {
+      'R',  'I',  'F',  'F',  0x1c, 0x00, 0x00, 0x00, 'W',  'E',  'B',  'P',
+      'V',  'P',  '8',  'L',  0x0f, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+      0x00, 0x28, 0x40, 0x01, 0x0a, 0x50, 0x00, 0x00, 0x24, 0xd1, 0x01, 0x00,
+  };
+  {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    EXPECT_EQ(WebPDecode(kInvalidWebp, sizeof(kInvalidWebp), &config),
+              VP8_STATUS_BITSTREAM_ERROR);
+    WebPFreeDecBuffer(&config.output);
+  }
+  for (bool use_update : {false, true}) {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    constexpr size_t kPrefixSize = 34;
+    EXPECT_EQ(use_update ? WebPIUpdate(idec, kInvalidWebp, kPrefixSize)
+                         : WebPIAppend(idec, kInvalidWebp, kPrefixSize),
+              VP8_STATUS_SUSPENDED);
+    EXPECT_EQ(use_update ? WebPIUpdate(idec, kInvalidWebp, sizeof(kInvalidWebp))
+                         : WebPIAppend(idec, kInvalidWebp + kPrefixSize,
+                                       sizeof(kInvalidWebp) - kPrefixSize),
+              VP8_STATUS_BITSTREAM_ERROR);
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+
+  // 2. Valid 1x1 VP8L whose DIST tree's final 2-bit code-length symbol sits at
+  // payload byte 14 bits 0..1, followed by GREEN pixel bit 2.
+  static constexpr uint8_t kValidWebp[] = {
+      'R',  'I',  'F',  'F',  0x1c, 0x00, 0x00, 0x00, 'W',  'E',  'B',  'P',
+      'V',  'P',  '8',  'L',  0x0f, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+      0x00, 0x38, 0xc0, 0x7f, 0x01, 0x22, 0x04, 0x10, 0x69, 0x22, 0x05, 0x00,
+  };
+  {
+    WebPDecoderConfig ref_config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+    ASSERT_EQ(WebPDecode(kValidWebp, sizeof(kValidWebp), &ref_config),
+              VP8_STATUS_OK);
+    for (bool use_update : {false, true}) {
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+      constexpr size_t kPrefixSize = 34;
+      EXPECT_EQ(use_update ? WebPIUpdate(idec, kValidWebp, kPrefixSize)
+                           : WebPIAppend(idec, kValidWebp, kPrefixSize),
+                VP8_STATUS_SUSPENDED);
+      EXPECT_EQ(use_update ? WebPIUpdate(idec, kValidWebp, sizeof(kValidWebp))
+                           : WebPIAppend(idec, kValidWebp + kPrefixSize,
+                                         sizeof(kValidWebp) - kPrefixSize),
+                VP8_STATUS_OK);
+      ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
+      EXPECT_EQ(
+          std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
+                      config.output.u.RGBA.size),
+          0);
+      WebPIDelete(idec);
+      WebPFreeDecBuffer(&config.output);
+    }
+    WebPFreeDecBuffer(&ref_config.output);
+  }
+
+  // 3. Valid exact-EOF 1-symbol code-length tree (p->bits == 0) consumes 0 bits
+  // in ReadHuffmanCodeLengths() and must still succeed.
+  static constexpr uint8_t kExactEofZeroBitClWebp[] = {
+      'R',  'I',  'F',  'F',  0x1a, 0x00, 0x00, 0x00, 'W',  'E',  'B',  'P',
+      'V',  'P',  '8',  'L',  0x0e, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+      0x00, 0x28, 0x40, 0x01, 0x0a, 0x50, 0x00, 0x00, 0x20, 0x03,
+  };
+  {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    EXPECT_EQ(WebPDecode(kExactEofZeroBitClWebp, sizeof(kExactEofZeroBitClWebp),
+                         &config),
+              VP8_STATUS_OK);
+    WebPFreeDecBuffer(&config.output);
+  }
+}

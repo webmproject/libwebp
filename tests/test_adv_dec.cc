@@ -1,0 +1,475 @@
+// Copyright 2011 Google Inc.
+//
+// Use of this source code is governed by a BSD-style license
+// that can be found in the COPYING file in the root of the source
+// tree. An additional intellectual property rights grant can be found
+// in the file PATENTS. All contributing project authors may
+// be found in the AUTHORS file in the root of the source tree.
+// -----------------------------------------------------------------------------
+//
+// Author: skal@google.com (Pascal Massimino)
+//
+// Unit-tests for advanced decoding API.
+
+#include "tests/test_adv_dec.h"
+
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "absl/flags/flag.h"
+#include "absl/log/check.h"
+#include "gtest/gtest.h"
+#include "src/dec/webpi_dec.h"  // WebPGrabDecBuffer, etc.
+#include "src/webp/decode.h"
+#include "tests/file_utils.h"
+#include "tests/test_utils.h"
+
+using testing::ReadTestFileToStringOrDie;
+
+ABSL_FLAG(bool, details, false,
+          "if true, print extra test details (and skip some CHECKs).");
+ABSL_FLAG(bool, dump, false,
+          "if true, dump PNG for reference and decoded pictures.");
+ABSL_FLAG(int32_t, num_tests, 10, "how many tests to perform.");
+
+namespace {
+
+static constexpr ExhaustiveScalingCroppingTestCase
+    kExhaustiveScalingCroppingCases[] = {{"small_1x1.webp", 33, 33},
+                                         {"lossy_alpha1.webp", 4, 4}};
+
+TEST_P(ExhaustiveScalingCroppingTest, TestExhaustiveScalingCropping) {
+  RunExhaustiveScalingCroppingTest(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(ExhaustiveScalingCroppingTestInstantiation,
+                         ExhaustiveScalingCroppingTest,
+                         ::testing::ValuesIn(kExhaustiveScalingCroppingCases));
+
+TEST(ExtremeScalingTest, IntegerOverflow) {
+  std::string webp;
+  ReadTestFileToStringOrDie("bryce.webp", &webp);
+  const uint8_t* const data = reinterpret_cast<const uint8_t*>(webp.data());
+  const size_t data_size = webp.size();
+
+  WebPBitstreamFeatures input;
+  ASSERT_EQ(WebPGetFeatures(data, data_size, &input), VP8_STATUS_OK);
+
+  WebPDecoderConfig config;
+  ASSERT_EQ(WebPInitDecoderConfig(&config), 1);
+  CHECK(WebPInitDecBuffer(&config.output));
+  config.output.colorspace = MODE_RGB;
+  // The source is 11158x2156 so we have 2^20 x 2156 (12-bits) during the
+  // scale ratio calculation. The calculation is independent of the colorspace
+  // and decode mode so we just use one as the scaling will be slow.
+  config.options.use_scaling = 1;
+  config.options.scaled_width = 1 << 20;
+  config.options.scaled_height = 1;
+  EXPECT_TRUE(WebPValidateDecoderConfig(&config));
+  EXPECT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_OK);
+  WebPFreeDecBuffer(&config.output);
+}
+
+static constexpr CroppingTestCase kCroppingTestCases[] = {
+    {"lossy_extreme_probabilities.webp", false},
+    {"lossy_alpha1.webp", false},
+    {"lossless_vec_1_0.webp", true},
+    {"lossless_color_transform.webp", true}};
+
+TEST_P(CroppingTest, TestCropping) {
+  RunCroppingTest(GetParam(), absl::GetFlag(FLAGS_num_tests),
+                  absl::GetFlag(FLAGS_details), absl::GetFlag(FLAGS_dump));
+}
+
+INSTANTIATE_TEST_SUITE_P(CroppingTestInstantiation, CroppingTest,
+                         ::testing::ValuesIn(kCroppingTestCases));
+
+//------------------------------------------------------------------------------
+
+TEST(AdvAPI, TestAdvancedAPIError) {  // test advanced-API bad calls
+  WebPDecoderConfig config;
+  CHECK_EQ(WebPInitDecoderConfig(NULL), 0);
+  CHECK_EQ(WebPInitDecoderConfigInternal(&config, -1), 0);
+  CHECK_EQ(WebPInitDecoderConfig(&config), 1);
+
+  WebPBitstreamFeatures features;
+  const uint8_t fake_buf[] = {16, 23, 68, 16, 73, 64, 71};
+  const size_t fake_size = sizeof(fake_buf);
+
+  CHECK_EQ(WebPGetFeaturesInternal(fake_buf, fake_size, &features, -1),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPGetFeatures(NULL, fake_size, &features),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPGetFeatures(fake_buf, 0, &features), VP8_STATUS_NOT_ENOUGH_DATA);
+  CHECK_EQ(WebPGetFeatures(fake_buf, fake_size, NULL),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPGetFeatures(fake_buf, fake_size, &features),
+           VP8_STATUS_NOT_ENOUGH_DATA);
+
+  CHECK_EQ(WebPDecode(NULL, fake_size, &config), VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPDecode(fake_buf, 0, &config), VP8_STATUS_BITSTREAM_ERROR);
+  CHECK_EQ(WebPDecode(fake_buf, fake_size, NULL), VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPDecode(fake_buf, fake_size, &config),
+           VP8_STATUS_BITSTREAM_ERROR);
+
+  // The following NULL-parameter calls are legal:
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(NULL, fake_size, &config)));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(fake_buf, 0, &config)));
+  EXPECT_NO_FATAL_FAILURE(WebPIDelete(WebPIDecode(fake_buf, fake_size, NULL)));
+}
+
+//------------------------------------------------------------------------------
+
+class TestDecBuffer : public ::testing::TestWithParam<int> {};
+
+TEST_P(TestDecBuffer, DecodeToDecBuffer) {
+  const int is_external = GetParam();
+  WebPDecBuffer buf;
+  uint8_t fake_buf[] = {65, 43, 35};
+  CHECK_EQ(WebPInitDecBufferInternal(NULL, WEBP_DECODER_ABI_VERSION), 0);
+  CHECK_EQ(WebPInitDecBufferInternal(&buf, -1), 0);
+  CHECK(WebPInitDecBuffer(&buf));
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(NULL));
+  WebPFreeDecBuffer(&buf);
+
+  CHECK(WebPInitDecBuffer(&buf));
+  buf.is_external_memory = is_external;
+  buf.private_memory = fake_buf;
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&buf));
+  CHECK(buf.private_memory == NULL);
+
+  WebPDecBuffer buf2;
+  CHECK(WebPInitDecBuffer(&buf));
+  buf.is_external_memory = is_external;
+  buf.private_memory = fake_buf;
+  CHECK(WebPInitDecBuffer(&buf2));
+  buf2.is_external_memory = is_external;
+  buf2.private_memory = fake_buf + 1;
+  EXPECT_NO_FATAL_FAILURE(WebPGrabDecBuffer(&buf, &buf2));
+  CHECK_EQ(buf.is_external_memory, 1);
+  CHECK(buf.private_memory == NULL);
+  CHECK_EQ(buf2.is_external_memory, is_external);
+  CHECK_EQ(buf2.private_memory, fake_buf);
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&buf));
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&buf2));
+
+  WebPDecBuffer buf3;
+  CHECK(WebPInitDecBuffer(&buf3));
+  CHECK(WebPInitDecBuffer(&buf));
+  buf.is_external_memory = is_external;
+  buf.private_memory = fake_buf;
+  EXPECT_NO_FATAL_FAILURE(WebPCopyDecBuffer(&buf, &buf3));
+  CHECK_EQ(buf.is_external_memory, is_external);
+  CHECK_EQ(buf3.is_external_memory, 1);
+  CHECK(buf.private_memory != NULL);
+  CHECK(buf3.private_memory == NULL);
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&buf));
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&buf3));
+}
+
+INSTANTIATE_TEST_SUITE_P(TestDecBufferInstantiation, TestDecBuffer,
+                         ::testing::Values(1, 2));
+
+//------------------------------------------------------------------------------
+
+TEST(AdvAPI, TestBadParamsAPI) {  // Test erroneous calls on WebPDecParams
+  EXPECT_NO_FATAL_FAILURE(WebPResetDecParams(NULL));  // shouldn't crash
+
+  WebPDecParams params;
+  WebPResetDecParams(&params);
+
+  WebPDecoderOptions options;
+  params.options = &options;
+
+  WebPDecBuffer output;
+  CHECK(WebPInitDecBuffer(&output));
+  params.output = &output;
+
+  CHECK_EQ(WebPAllocateDecBuffer(0, 0, &options, params.output),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPAllocateDecBuffer(-1, 240, &options, params.output),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPAllocateDecBuffer(320, -1, &options, params.output),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPAllocateDecBuffer(320, 240, &options, NULL),
+           VP8_STATUS_INVALID_PARAM);
+  CHECK_EQ(WebPAllocateDecBuffer(320, 240, NULL, params.output), VP8_STATUS_OK);
+  CHECK_EQ(WebPAllocateDecBuffer(200, 200, NULL, params.output), VP8_STATUS_OK);
+
+  WebPResetDecParams(&params);
+  WebPFreeDecBuffer(&output);  // reclaim memory
+}
+
+//------------------------------------------------------------------------------
+
+WebPRGBABuffer* InitValidRGBABuffer(WebPDecBuffer* const output, int w, int h,
+                                    WEBP_CSP_MODE csp_mode) {
+  static uint8_t dummy8;
+  output->colorspace = csp_mode;
+  output->is_external_memory = 1;
+  output->width = w;
+  output->height = h;
+  WebPRGBABuffer* const buf = &output->u.RGBA;
+  buf->rgba = &dummy8;
+  const size_t bpp = kModeBpp[csp_mode];
+  buf->stride = bpp * w + 3;
+  buf->size = buf->stride * (h - 1) + bpp * w;
+  return buf;
+}
+
+WebPYUVABuffer* InitValidYUVABuffer(WebPDecBuffer* const output, int w, int h,
+                                    WEBP_CSP_MODE csp_mode) {
+  static uint8_t dummy8;
+  const int uv_w = (w + 1) / 2, uv_h = (h + 1) / 2;
+  output->colorspace = csp_mode;
+  output->is_external_memory = 1;
+  output->width = w;
+  output->height = h;
+  WebPYUVABuffer* const buf = &output->u.YUVA;
+  buf->y = &dummy8;
+  buf->u = &dummy8;
+  buf->v = &dummy8;
+  buf->a = &dummy8;
+  buf->y_stride = w + 7;
+  buf->u_stride = uv_w + 3;
+  buf->v_stride = uv_w + 5;
+  buf->a_stride = w + 11;
+  buf->y_size = buf->y_stride * (h - 1) + w;
+  buf->u_size = buf->u_stride * (uv_h - 1) + uv_w;
+  buf->v_size = buf->v_stride * (uv_h - 1) + uv_w;
+  buf->a_size = buf->a_stride * (h - 1) + w;
+  return buf;
+}
+
+class BadParamTest : public ::testing::TestWithParam<WEBP_CSP_MODE> {};
+
+TEST_P(BadParamTest, TestBadBufferParams) {
+  WEBP_CSP_MODE csp_mode = GetParam();
+  const int w = 17, h = 17;
+  bool done = false;
+  if (WebPIsRGBMode(csp_mode)) {
+    for (int test_case = 0; !done; ++test_case) {
+      WebPDecBuffer output;
+      CHECK(WebPInitDecBuffer(&output));
+      auto* buf = InitValidRGBABuffer(&output, w, h, csp_mode);
+      switch (test_case) {
+        case 0:
+          buf->rgba = NULL;
+          break;
+        case 1:
+          buf->stride /= 2;
+          break;
+        case 2:
+          buf->size -= 1;
+          break;
+        default:
+          output.is_external_memory = 2;  // just testin'
+          done = true;
+          break;
+      }
+      CHECK_EQ(WebPAllocateDecBuffer(w, h, NULL, &output),
+               done ? VP8_STATUS_OK : VP8_STATUS_INVALID_PARAM)
+          << "Test case #" << test_case;
+      WebPFreeDecBuffer(&output);  // shouldn't crash
+      WebPFreeDecBuffer(&output);  // try the double-free too
+    }
+  } else if (csp_mode != MODE_LAST) {
+    for (int test_case = 0; !done; ++test_case) {
+      WebPDecBuffer output;
+      CHECK(WebPInitDecBuffer(&output));
+      auto* buf = InitValidYUVABuffer(&output, w, h, csp_mode);
+      switch (test_case) {
+        case 0:
+          buf->y = NULL;
+          break;
+        case 1:
+          buf->y_stride /= 2;
+          break;
+        case 2:
+          buf->y_size -= 1;
+          break;
+        case 3:
+          buf->u = NULL;
+          break;
+        case 4:
+          buf->u_stride /= 2;
+          break;
+        case 5:
+          buf->u_size -= 1;
+          break;
+        case 6:
+          buf->v = NULL;
+          break;
+        case 7:
+          buf->v_stride /= 2;
+          break;
+        case 8:
+          buf->v_size -= 1;
+          break;
+        case 9: {
+          if (!WebPIsAlphaMode(csp_mode)) {
+            done = true;  // skip alpha-testing
+          } else {
+            buf->a = NULL;
+          }
+          break;
+        }
+        case 10:
+          buf->a_stride /= 2;
+          break;
+        case 11:
+          buf->a_size -= 1;
+          break;
+        default:
+          output.is_external_memory = 2;  // just testin'
+          done = true;
+          break;
+      }
+      CHECK_EQ(WebPAllocateDecBuffer(w, h, NULL, &output),
+               done ? VP8_STATUS_OK : VP8_STATUS_INVALID_PARAM)
+          << "Test case #" << test_case;
+      WebPFreeDecBuffer(&output);  // shouldn't crash
+      WebPFreeDecBuffer(&output);  // try the double-free too
+    }
+  } else {  // test invalid csp_mode
+    WebPDecBuffer output;
+    CHECK(WebPInitDecBuffer(&output));
+    InitValidYUVABuffer(&output, w, h, csp_mode);
+    CHECK_EQ(WebPAllocateDecBuffer(w, h, NULL, &output),
+             VP8_STATUS_INVALID_PARAM);
+    WebPFreeDecBuffer(&output);  // shouldn't crash
+    WebPFreeDecBuffer(&output);  // try the double-free too
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(BadParamTestInstantiation, BadParamTest,
+                         ::testing::Values(MODE_YUVA, MODE_YUV, MODE_RGBA,
+                                           MODE_BGR, MODE_LAST));
+
+TEST(AdvAPI, TruncatedAfterAlphChunkFeatures) {
+  // RIFF/WEBP + VP8X (flags=0, 1x1) + complete ALPH + 1x1 VP8L.
+  static const uint8_t kData[] = {
+      'R', 'I', 'F', 'F', 46,  0,   0,    0, 'W', 'E', 'B', 'P', 'V', 'P',
+      '8', 'X', 10,  0,   0,   0,   0,    0, 0,   0,   0,   0,   0,   0,
+      0,   0,   'A', 'L', 'P', 'H', 2,    0, 0,   0,   0,   0,   'V', 'P',
+      '8', 'L', 6,   0,   0,   0,   0x2f, 0, 0,   0,   0,   0};
+  WebPBitstreamFeatures f_trunc, f_full;
+  ASSERT_EQ(WebPGetFeatures(kData, sizeof(kData) - 14, &f_trunc),
+            VP8_STATUS_OK);
+  ASSERT_EQ(WebPGetFeatures(kData, sizeof(kData), &f_full), VP8_STATUS_OK);
+  EXPECT_EQ(f_trunc.has_alpha, 1);
+  EXPECT_EQ(f_trunc.has_alpha, f_full.has_alpha);
+}
+
+#define TEST_BAD_CROP(top, left, width, height)                               \
+  do {                                                                        \
+    config.options.crop_left = (top);                                         \
+    config.options.crop_top = (left);                                         \
+    config.options.crop_width = (width);                                      \
+    config.options.crop_height = (height);                                    \
+    EXPECT_FALSE(WebPValidateDecoderConfig(&config));                         \
+    CHECK_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_INVALID_PARAM); \
+  } while (0)
+
+TEST(AdvAPI, TestBadConfigAPI) {  // Test erroneous calls on WebPDecoderConfig
+  std::string webp;
+  ReadTestFileToStringOrDie("examples/test.webp", &webp);
+  const uint8_t* const data = reinterpret_cast<const uint8_t*>(webp.data());
+  const size_t data_size = webp.size();
+
+  WebPDecoderConfig config;
+  CHECK_EQ(WebPInitDecoderConfigInternal(&config, -1), 0);
+  CHECK_EQ(WebPInitDecoderConfig(&config), 1);
+
+  int width, height;
+  {
+    WebPBitstreamFeatures features;
+    CHECK_EQ(WebPGetFeatures(nullptr, data_size, &features),
+             VP8_STATUS_INVALID_PARAM);
+    CHECK_EQ(WebPGetFeatures(data, 0, &features), VP8_STATUS_NOT_ENOUGH_DATA);
+    CHECK_EQ(WebPGetFeatures(data, 9, &features), VP8_STATUS_NOT_ENOUGH_DATA);
+    CHECK_EQ(WebPGetFeatures(data, data_size, nullptr),
+             VP8_STATUS_INVALID_PARAM);
+    CHECK_EQ(WebPGetFeatures(data, data_size, &features), VP8_STATUS_OK);
+    width = features.width;
+    height = features.height;
+  }
+
+  config.options.use_cropping = 1;
+
+  TEST_BAD_CROP(-1, 0, width, height);
+  TEST_BAD_CROP(0, -1, width, height);
+  TEST_BAD_CROP(0, 0, width + 1, height);
+  TEST_BAD_CROP(0, 0, width, height + 1);
+  TEST_BAD_CROP(width - 8, 0, 10, 10);
+  TEST_BAD_CROP(0, height - 8, 10, 10);
+  TEST_BAD_CROP(0, 0, -width, height);
+  TEST_BAD_CROP(0, 0, width, -height);
+  TEST_BAD_CROP(width, 0, 1, height);
+  TEST_BAD_CROP(0, height, width, 1);
+  TEST_BAD_CROP(INT_MAX, 0, width, height);
+  TEST_BAD_CROP(0, INT_MAX, width, height);
+  TEST_BAD_CROP(0, 0, INT_MAX, height);
+  TEST_BAD_CROP(0, 0, width, INT_MAX);
+  // Try freeing non-allocated memory after a failure:
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&config.output));
+  // Try calling it twice:
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&config.output));
+
+  // Try again, but with real allocated memory now:
+  CHECK_EQ(WebPAllocateDecBuffer(32, 24, nullptr, &config.output),
+           VP8_STATUS_OK);
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&config.output));
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&config.output));
+  CHECK_EQ(config.output.private_memory, nullptr);
+}
+
+#undef TEST_BAD_CROP
+
+#define TEST_BAD_SCALING(width, height)                                       \
+  do {                                                                        \
+    config.options.scaled_width = (width);                                    \
+    config.options.scaled_height = (height);                                  \
+    EXPECT_FALSE(WebPValidateDecoderConfig(&config));                         \
+    CHECK_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_INVALID_PARAM); \
+  } while (0)
+
+TEST(AdvAPI, TestBadScalingAPI) {  // Test erroneous scaling calls
+  std::string webp;
+  ReadTestFileToStringOrDie("examples/test.webp", &webp);
+  const uint8_t* const data = reinterpret_cast<const uint8_t*>(webp.data());
+  const size_t data_size = webp.size();
+
+  WebPDecoderConfig config;
+  CHECK_EQ(WebPInitDecoderConfigInternal(&config, -1), 0);
+  CHECK_EQ(WebPInitDecoderConfig(&config), 1);
+
+  WebPBitstreamFeatures features;
+  CHECK_EQ(WebPGetFeatures(data, data_size, &features), VP8_STATUS_OK);
+  const int width = features.width;
+  const int height = features.height;
+
+  config.options.use_scaling = 1;
+
+  TEST_BAD_SCALING(-1, height);
+  TEST_BAD_SCALING(width, -1);
+  TEST_BAD_SCALING(0, 0);
+  TEST_BAD_SCALING(0, 0x7fffffff);
+  TEST_BAD_SCALING(0x7fffffff, 0);
+  TEST_BAD_SCALING(1, INT_MAX / 2 + 1);
+  TEST_BAD_SCALING(INT_MAX / 2 + 1, 1);
+
+  // Finish with a 'normal' scaling to 1x1.
+  config.options.scaled_width = 1;
+  config.options.scaled_height = 1;
+  EXPECT_TRUE(WebPValidateDecoderConfig(&config));
+  CHECK_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_OK);
+  EXPECT_NO_FATAL_FAILURE(WebPFreeDecBuffer(&config.output));
+  CHECK_EQ(config.output.private_memory, nullptr);
+}
+
+#undef TEST_BAD_SCALING
+
+}  // namespace
