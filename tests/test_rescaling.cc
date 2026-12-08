@@ -437,3 +437,17 @@ TEST_P(RescalingTest, LargeShrinkConstantRowAndExpandParity) {
 //-----------------------------------------------------------------------------
 
 INSTANTIATE_TEST_SUITE_P(Tests, RescalingTest, ::testing::ValuesIn(kCPUInfos));
+
+TEST(RescalerUtils, Needs64BitExtremeDownscale) {
+  // 16383x16383 -> 1x1: a huge number of source rows (16383) accumulate into
+  // a single output row, each contributing up to 255 * src_width. Overflows
+  // a 32-bit accumulator; see WebPRescalerNeeds64Bit().
+  EXPECT_TRUE(WebPRescalerNeeds64Bit(16383, 16383, 1, 1));
+}
+
+TEST(RescalerUtils, Needs64BitExtremeUpscale) {
+  // 64x128 -> 524288x1: horizontal upscale makes each row contribute up to
+  // 255 * (dst_width - 1), and 128 rows accumulate into the single output
+  // row (dst_height == 1). Also overflows a 32-bit accumulator.
+  EXPECT_TRUE(WebPRescalerNeeds64Bit(64, 128, 524288, 1));
+}

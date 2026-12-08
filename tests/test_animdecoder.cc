@@ -428,3 +428,52 @@ TEST(AnimDecoderAPITest, DirtyRectFullFrameTransition) {
     WebPAnimDecoderReset(dec.get());
   }
 }
+
+TEST(AnimDecoder, Buganizer498967090) {
+  const std::string blob(
+      "ALPH\000\000\000\000\000\000\000\000\003\000\000\000\014EBPVP8 "
+      "\030\000\000\0000\001\000\235\001*\002\000\001\000\003\0004%"
+      "\244\000\003~\000*\316\373\224\"AFM\"<0\334\"\231J\002`"
+      "\256\233\233\233\233\272\000\000",
+      72);
+  const WebPData webp_data = {reinterpret_cast<const uint8_t*>(blob.data()),
+                              blob.size()};
+  WebPAnimDecoder* const dec = WebPAnimDecoderNew(&webp_data, nullptr);
+  if (dec == nullptr) return;
+  WebPAnimInfo info;
+  if (WebPAnimDecoderGetInfo(dec, &info)) {
+    while (WebPAnimDecoderHasMoreFrames(dec)) {
+      uint8_t* buf;
+      int timestamp;
+      if (!WebPAnimDecoderGetNext(dec, &buf, &timestamp)) break;
+    }
+  }
+  WebPAnimDecoderDelete(dec);
+}
+
+TEST(AnimationApi, Buganizer498965803) {
+  const std::string blob(
+      "ALPH\000\000\000\000\000\000\000\000\021\000\000\000\t\305"
+      "\006d\301\013\177\000\000webp\034\205\000#@VP8 "
+      "!\000\000\000v\003\000\235\001*\007\200\"\000\0020("
+      "\000\377\377\377\003\000\000\000\311\311\311\311\311\311\311"
+      "\311\311\311\311\311\311\311\311\311\311\311\311\311\311\211"
+      "\311\311\311\311\311\030\030\030\030\030\030\311\311",
+      98);
+  const WebPData webp_data = {reinterpret_cast<const uint8_t*>(blob.data()),
+                              blob.size()};
+  if (WebPDemuxer* const demux = WebPDemux(&webp_data)) {
+    WebPDemuxDelete(demux);
+  }
+  WebPAnimDecoderOptions dec_options;
+  ASSERT_TRUE(WebPAnimDecoderOptionsInit(&dec_options));
+  dec_options.use_threads = false;
+  dec_options.color_mode = static_cast<WEBP_CSP_MODE>(1);
+  WebPAnimDecoder* const dec = WebPAnimDecoderNew(&webp_data, &dec_options);
+  if (dec == nullptr) return;
+  uint8_t* buf;
+  int timestamp;
+  while (WebPAnimDecoderGetNext(dec, &buf, &timestamp)) {
+  }
+  WebPAnimDecoderDelete(dec);
+}

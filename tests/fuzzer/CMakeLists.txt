@@ -67,26 +67,8 @@ endif()
 if(WEBP_BUILD_LIBWEBPMUX)
   add_webp_fuzztest(animation_api_fuzzer webpdemux)
   add_webp_fuzztest(animdecoder_fuzzer imageioutil webpdemux)
-  # The tests call the internal WebPAnimEncoderRefineRect(), which is not
-  # exported from shared builds of libwebpmux: compile the mux sources into
-  # the test binary (like huffman_fuzzer does with the webpdecode object
-  # library) so the tests link in every configuration.
-  add_webp_fuzztest(animencoder_fuzzer)
-  target_sources(animencoder_fuzzer PRIVATE ${WEBP_MUX_SRCS})
-  if(WEBP_ENABLE_FBOUNDS_SAFETY)
-    target_compile_options(animencoder_fuzzer
-                           PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
-  endif()
-  # The tests call internal mux size helpers (ChunkListDiskSize,
-  # MuxImageDiskSize, MuxGetRiffSize, MuxGetSynthesizedSize), which are not
-  # exported from shared builds of libwebpmux: compile the mux sources into
-  # the test binary so the tests link in every configuration.
-  add_webp_fuzztest(mux_demux_api_fuzzer webpdemux)
-  target_sources(mux_demux_api_fuzzer PRIVATE ${WEBP_MUX_SRCS})
-  if(WEBP_ENABLE_FBOUNDS_SAFETY)
-    target_compile_options(mux_demux_api_fuzzer
-                           PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
-  endif()
+  add_webp_fuzztest(animencoder_fuzzer libwebpmux)
+  add_webp_fuzztest(mux_demux_api_fuzzer libwebpmux webpdemux)
 endif()
 
 if(WEBP_BUILD_WEBPINFO)

@@ -9,9 +9,11 @@
 //
 // Author: urvang@google.com (Urvang Joshi)
 
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/random/random.h"
@@ -23,6 +25,7 @@
 #include "src/webp/format_constants.h"
 #include "src/webp/mux.h"
 #include "src/webp/mux_types.h"
+#include "tests/fuzzer/img_alpha.h"
 #include "tests/test_utils.h"
 
 namespace {
@@ -649,4 +652,261 @@ TEST(AnimEncoderAPITest, LossyBlendingCarriesOverSemiTransparentRgbDrift) {
   ASSERT_NE(rgba, nullptr);
   const int final_expected_red = 20 + (kNumFrames - 1) * 5;
   EXPECT_NEAR(rgba[(32 * kWidth + 32) * 4 + 0], final_expected_red, 30);
+}
+
+TEST(AnimIndexEncoder, Buganizer498967191) {
+  WebPAnimEncoderOptions anim_config;
+  ASSERT_TRUE(WebPAnimEncoderOptionsInit(&anim_config));
+  anim_config.minimize_size = false;
+  anim_config.kmin = 0;
+  anim_config.kmax = 1;
+  anim_config.allow_mixed = true;
+
+  WebPPicture pic0;
+  ASSERT_TRUE(WebPPictureInit(&pic0));
+  pic0.use_argb = 1;
+  pic0.width = kImgAlphaWidth;
+  pic0.height = kImgAlphaHeight;
+  ASSERT_TRUE(WebPPictureImportRGBA(&pic0, kImgAlphaData, kImgAlphaWidth * 4));
+  const int cropped_width = pic0.width / 6;
+  const int cropped_height = pic0.height / 1;
+  const int cropped_left = (pic0.width - cropped_width) / 2;
+  const int cropped_top = (pic0.height - cropped_height) / 1;
+  ASSERT_TRUE(WebPPictureCrop(&pic0, cropped_left, cropped_top, cropped_width,
+                              cropped_height));
+
+  const std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+      WebPAnimEncoderNew(pic0.width, pic0.height, &anim_config),
+      WebPAnimEncoderDelete);
+  ASSERT_NE(enc, nullptr);
+
+  WebPConfig config0 = {0,  0.f, 6, static_cast<WebPImageHint>(3),
+                        0,  0.f, 4, 0,
+                        38, 7,   1, 0,
+                        0,  0,   1, 10,
+                        1,  1,   1, 10,
+                        0,  0,   0, 20,
+                        1,  0,   0, 0,
+                        100};
+  EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &pic0, 0, &config0));
+  const int width = pic0.width;
+  const int height = pic0.height;
+  WebPPictureFree(&pic0);
+
+  WebPPicture pic1;
+  ASSERT_TRUE(WebPPictureInit(&pic1));
+  pic1.use_argb = 1;
+  pic1.width = kImgAlphaWidth;
+  pic1.height = kImgAlphaHeight;
+  ASSERT_TRUE(WebPPictureImportRGBA(&pic1, kImgAlphaData, kImgAlphaWidth * 4));
+  ASSERT_TRUE(WebPPictureRescale(&pic1, width, height));
+  WebPConfig config1 = {1,   0.f, 1, static_cast<WebPImageHint>(3),
+                        0,   0.f, 1, 0,
+                        100, 0,   1, 0,
+                        1,   0,   0, 10,
+                        1,   1,   0, 10,
+                        0,   1,   0, 0,
+                        1,   0,   0, 0,
+                        100};
+  EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &pic1, 0, &config1));
+  WebPPictureFree(&pic1);
+
+  EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), nullptr, 7248, nullptr));
+  WebPData webp_data;
+  WebPDataInit(&webp_data);
+  EXPECT_TRUE(WebPAnimEncoderAssemble(enc.get(), &webp_data));
+  WebPDataClear(&webp_data);
+}
+
+// 'kmax - kmin' used to overflow when kmax == 2 and kmin was close to INT_MIN,
+// and WebPAnimEncoderNew() could then fail.
+TEST(AnimIndexEncoder, ExtremeNegativeKmin) {
+  constexpr int kSize = 16;
+  constexpr int kNumFrames = 3;
+  for (const int kmin : {INT_MIN, INT_MIN + 1, INT_MIN + 2, -100, 0}) {
+    WebPAnimEncoderOptions options;
+    ASSERT_TRUE(WebPAnimEncoderOptionsInit(&options));
+    options.kmax = 2;
+    options.kmin = kmin;
+    const std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)>
+        enc(WebPAnimEncoderNew(kSize, kSize, &options), WebPAnimEncoderDelete);
+    ASSERT_NE(enc.get(), nullptr) << "kmin=" << kmin;
+    WebPConfig config;
+    ASSERT_TRUE(WebPConfigInit(&config));
+    config.lossless = 1;
+    config.method = 0;
+    for (int i = 0; i < kNumFrames; ++i) {
+      WebPPicture pic;
+      ASSERT_TRUE(WebPPictureInit(&pic));
+      pic.use_argb = 1;
+      pic.width = kSize;
+      pic.height = kSize;
+      ASSERT_TRUE(WebPPictureAlloc(&pic));
+      for (int p = 0; p < kSize * kSize; ++p) {
+        pic.argb[(p / kSize) * pic.argb_stride + (p % kSize)] =
+            0xff000000u | ((p * 2654435761u + i * 40503u) & 0xffffffu);
+      }
+      EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &pic, i * 40, &config));
+      WebPPictureFree(&pic);
+    }
+    EXPECT_TRUE(
+        WebPAnimEncoderAdd(enc.get(), nullptr, kNumFrames * 40, nullptr));
+    WebPData data;
+    WebPDataInit(&data);
+    EXPECT_TRUE(WebPAnimEncoderAssemble(enc.get(), &data));
+    WebPDataClear(&data);
+  }
+}
+
+// WebPAnimEncoderAssemble() flushes all frames: adding frames afterwards must
+// be rejected instead of accessing the (now empty) frame cache.
+TEST(AnimIndexEncoder, AddAfterAssemble) {
+  constexpr int kSize = 16;
+  const std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+      WebPAnimEncoderNew(kSize, kSize, nullptr), WebPAnimEncoderDelete);
+  ASSERT_NE(enc.get(), nullptr);
+  WebPConfig config;
+  ASSERT_TRUE(WebPConfigInit(&config));
+  config.lossless = 1;
+  config.method = 0;
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.use_argb = 1;
+  pic.width = kSize;
+  pic.height = kSize;
+  ASSERT_TRUE(WebPPictureAlloc(&pic));
+  for (int i = 0; i < 2; ++i) {
+    for (int p = 0; p < kSize * kSize; ++p) {
+      pic.argb[(p / kSize) * pic.argb_stride + (p % kSize)] =
+          0xff000000u | ((p * 2654435761u + i * 40503u) & 0xffffffu);
+    }
+    EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &pic, i * 40, &config));
+  }
+  WebPData data;
+  WebPDataInit(&data);
+  ASSERT_TRUE(WebPAnimEncoderAssemble(enc.get(), &data));
+  const std::vector<uint8_t> assembled(data.bytes, data.bytes + data.size);
+  WebPDataClear(&data);
+
+  EXPECT_FALSE(WebPAnimEncoderAdd(enc.get(), &pic, 80, &config));
+  EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_INVALID_CONFIGURATION);
+  EXPECT_FALSE(WebPAnimEncoderAdd(enc.get(), nullptr, 120, nullptr));
+  EXPECT_STRNE(WebPAnimEncoderGetError(enc.get()), "");
+  WebPPictureFree(&pic);
+
+  // The already assembled animation is still available.
+  ASSERT_TRUE(WebPAnimEncoderAssemble(enc.get(), &data));
+  EXPECT_EQ(std::vector<uint8_t>(data.bytes, data.bytes + data.size),
+            assembled);
+  WebPDataClear(&data);
+}
+
+// A frame whose ARGB rows do not fit in 32-bit byte addressing must be
+// rejected up front instead of being copied with an overflowing
+// '4 * argb_stride' byte stride.
+TEST(AnimIndexEncoder, AddRejectsUnboundedArgbStride) {
+  constexpr int kSize = 64;
+  const std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+      WebPAnimEncoderNew(kSize, kSize, nullptr), WebPAnimEncoderDelete);
+  ASSERT_NE(enc.get(), nullptr);
+  WebPConfig config;
+  ASSERT_TRUE(WebPConfigInit(&config));
+  config.lossless = 1;
+  config.method = 0;
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.use_argb = 1;
+  pic.width = kSize;
+  pic.height = kSize;
+  ASSERT_TRUE(WebPPictureAlloc(&pic));
+  pic.argb_stride = 1 << 30;  // 4 * argb_stride overflows 'int'.
+  EXPECT_FALSE(WebPAnimEncoderAdd(enc.get(), &pic, 0, &config));
+  EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_BAD_DIMENSION);
+  EXPECT_STRNE(WebPAnimEncoderGetError(enc.get()), "");
+  WebPPictureFree(&pic);
+}
+
+// RefineRect() must reject pictures whose geometry the encoder cannot
+// address, before any pixel is touched. The buffers below are a few pixels
+// wide on purpose: a case that passed validation would make the rectangle
+// search read far past them.
+TEST(AnimEncoderRefineRect, RejectsInvalidGeometry) {
+  struct Case {
+    int width;
+    int height;
+    int stride;
+    bool null_buffer;
+  };
+  const Case cases[] = {
+      {64, 64, (1 << 29) + 16, false},  // 4 * stride overflows 'int'.
+      {64, 64, 63, false},              // Rows are closer than the width.
+      {INT_MAX / 4 + 1, 1, 1, false},   // 4 * width overflows 'int'.
+      {64, 64, 64, true},               // No buffer at all.
+  };
+  std::vector<uint32_t> pixels(16);
+  for (const Case& c : cases) {
+    WebPPicture prev, curr;
+    ASSERT_TRUE(WebPPictureInit(&prev));
+    ASSERT_TRUE(WebPPictureInit(&curr));
+    prev.use_argb = curr.use_argb = 1;
+    prev.width = curr.width = c.width;
+    prev.height = curr.height = c.height;
+    prev.argb_stride = curr.argb_stride = c.stride;
+    prev.argb = curr.argb = c.null_buffer ? nullptr : pixels.data();
+    int x = 0, y = 0, w = c.width, h = c.height;
+    EXPECT_EQ(WebPAnimEncoderRefineRect(&prev, &curr, /*is_lossless=*/1, 70.f,
+                                        &x, &y, &w, &h),
+              0)
+        << "width=" << c.width << " height=" << c.height
+        << " stride=" << c.stride << " null_buffer=" << c.null_buffer;
+  }
+}
+
+// Row padding is allowed: identical pixels must produce identical rectangles
+// with and without padding.
+TEST(AnimEncoderRefineRect, PaddedStride) {
+  constexpr int kSize = 64;
+  constexpr int kPaddedStride = 96;
+  std::vector<uint32_t> prev_tight(kSize * kSize, 0xff102030u);
+  std::vector<uint32_t> curr_tight = prev_tight;
+  std::vector<uint32_t> prev_padded(kPaddedStride * kSize, 0u);
+  std::vector<uint32_t> curr_padded(kPaddedStride * kSize, 0u);
+  for (int y = 24; y < 32; ++y) {
+    for (int x = 20; x < 28; ++x) {
+      curr_tight[y * kSize + x] = 0xff405060u;
+    }
+  }
+  for (int y = 0; y < kSize; ++y) {
+    memcpy(&prev_padded[y * kPaddedStride], &prev_tight[y * kSize],
+           kSize * sizeof(uint32_t));
+    memcpy(&curr_padded[y * kPaddedStride], &curr_tight[y * kSize],
+           kSize * sizeof(uint32_t));
+  }
+  WebPPicture prev_a, curr_a, prev_b, curr_b;
+  ASSERT_TRUE(WebPPictureInit(&prev_a));
+  ASSERT_TRUE(WebPPictureInit(&curr_a));
+  ASSERT_TRUE(WebPPictureInit(&prev_b));
+  ASSERT_TRUE(WebPPictureInit(&curr_b));
+  prev_a.use_argb = curr_a.use_argb = 1;
+  prev_b.use_argb = curr_b.use_argb = 1;
+  prev_a.width = curr_a.width = prev_b.width = curr_b.width = kSize;
+  prev_a.height = curr_a.height = prev_b.height = curr_b.height = kSize;
+  prev_a.argb_stride = curr_a.argb_stride = kSize;
+  prev_b.argb_stride = curr_b.argb_stride = kPaddedStride;
+  prev_a.argb = prev_tight.data();
+  curr_a.argb = curr_tight.data();
+  prev_b.argb = prev_padded.data();
+  curr_b.argb = curr_padded.data();
+  int x_a = 0, y_a = 0, w_a = kSize, h_a = kSize;
+  int x_b = 0, y_b = 0, w_b = kSize, h_b = kSize;
+  ASSERT_EQ(WebPAnimEncoderRefineRect(&prev_a, &curr_a, /*is_lossless=*/1, 70.f,
+                                      &x_a, &y_a, &w_a, &h_a),
+            1);
+  ASSERT_EQ(WebPAnimEncoderRefineRect(&prev_b, &curr_b, /*is_lossless=*/1, 70.f,
+                                      &x_b, &y_b, &w_b, &h_b),
+            1);
+  EXPECT_EQ(x_a, x_b);
+  EXPECT_EQ(y_a, y_b);
+  EXPECT_EQ(w_a, w_b);
+  EXPECT_EQ(h_a, h_b);
 }

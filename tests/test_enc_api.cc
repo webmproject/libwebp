@@ -33,6 +33,7 @@
 #include "src/webp/encode.h"
 #include "src/webp/types.h"
 #include "tests/file_utils.h"
+#include "tests/fuzzer/img_peak.h"
 #include "tests/test_utils.h"
 
 using testing::LoadPicture;
@@ -1644,4 +1645,175 @@ TEST(WebPEnc, TestPictureImportFlip) {
     WebPPictureFree(&pic1_flipped);
     WebPPictureFree(&pic1);
   }
+}
+
+// NaN compares false with everything, so it used to pass the range checks of
+// WebPValidateConfig() and reach float to int casts.
+TEST(Enc, ValidateConfigRejectsNaN) {
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  WebPConfig config;
+  ASSERT_TRUE(WebPConfigInit(&config));
+  EXPECT_TRUE(WebPValidateConfig(&config));
+  config.quality = kNaN;
+  EXPECT_FALSE(WebPValidateConfig(&config));
+  ASSERT_TRUE(WebPConfigInit(&config));
+  config.target_PSNR = kNaN;
+  EXPECT_FALSE(WebPValidateConfig(&config));
+
+  for (const int lossless : {0, 1}) {
+    ASSERT_TRUE(WebPConfigInit(&config));
+    config.lossless = lossless;
+    config.quality = kNaN;
+    WebPPicture pic;
+    ASSERT_TRUE(WebPPictureInit(&pic));
+    pic.use_argb = lossless;
+    pic.width = 32;
+    pic.height = 32;
+    ASSERT_TRUE(WebPPictureAlloc(&pic));
+    WebPMemoryWriter writer;
+    WebPMemoryWriterInit(&writer);
+    pic.writer = WebPMemoryWrite;
+    pic.custom_ptr = &writer;
+    EXPECT_FALSE(WebPEncode(&config, &pic));
+    EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_INVALID_CONFIGURATION);
+    WebPMemoryWriterClear(&writer);
+    WebPPictureFree(&pic);
+  }
+}
+
+#if !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+
+TEST(Enc, PlaneDistortionRejectsOverflowingStride) {
+  std::vector<uint8_t> buf(16, 42);
+  float distortion = 0.f;
+  float result = 0.f;
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), static_cast<size_t>(-1), buf.data(),
+                                4, 1, 2, 1, 0, &distortion, &result),
+            0);
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(),
+                                static_cast<size_t>(PTRDIFF_MAX) + 1, 1, 2, 1,
+                                0, &distortion, &result),
+            0);
+  EXPECT_EQ(
+      WebPPlaneDistortion(buf.data(), static_cast<size_t>(PTRDIFF_MAX),
+                          buf.data(), 4, 1, 2, 1, 2, &distortion, &result),
+      0);
+  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(), 4, 4, 4, 1, 0,
+                                &distortion, &result),
+            1);
+}
+
+#endif  // !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+
+TEST(Enc, PictureHasTransparencyRejectsInvalidGeometry) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+
+  std::vector<uint32_t> buf(8, 0x80ffffffu);
+  pic.use_argb = 1;
+  pic.width = 4;
+  pic.height = 2;
+  pic.argb = buf.data();
+  pic.argb_stride = 1 << 30;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+  pic.argb_stride = 2;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
+  pic.argb_stride = 4;
+  EXPECT_EQ(WebPPictureHasTransparency(&pic), 1);
+}
+
+// WebPPictureImportRGBA() documents no alignment requirement for 'rgba' or
+// 'rgba_stride', so the input must not be read through a uint32_t*.
+TEST(Enc, ImportRGBAUnalignedInput) {
+  constexpr int kWidth = 37;  // More than 16 pixels, to also hit SIMD loops.
+  constexpr int kHeight = 4;
+  for (int offset = 0; offset < 4; ++offset) {
+    for (int pad = 0; pad < 4; ++pad) {
+      const int stride = 4 * kWidth + pad;
+      // Exactly-sized buffer, so that out-of-bounds reads are detected.
+      std::vector<uint8_t> buf(offset + stride * (kHeight - 1) + 4 * kWidth);
+      for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<uint8_t>(i * 37 + 11);
+      }
+      const uint8_t* const rgba = buf.data() + offset;
+      WebPPicture pic;
+      ASSERT_TRUE(WebPPictureInit(&pic));
+      pic.use_argb = 1;
+      pic.width = kWidth;
+      pic.height = kHeight;
+      // On failure pic.argb is left null: free the picture and skip the
+      // pixel comparison below.
+      const bool imported = WebPPictureImportRGBA(&pic, rgba, stride);
+      EXPECT_TRUE(imported);
+      if (!imported) {
+        WebPPictureFree(&pic);
+        continue;
+      }
+      for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+          const uint8_t* const p = rgba + y * stride + 4 * x;
+          const uint32_t expected = (uint32_t{p[3]} << 24) |
+                                    (uint32_t{p[0]} << 16) |
+                                    (uint32_t{p[1]} << 8) | uint32_t{p[2]};
+          EXPECT_EQ(pic.argb[y * pic.argb_stride + x], expected)
+              << "offset=" << offset << " pad=" << pad << " x=" << x
+              << " y=" << y;
+        }
+      }
+      WebPPictureFree(&pic);
+    }
+  }
+}
+
+TEST(EncIndexDec, Buganizer498966814) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.use_argb = 0;
+  pic.width = kImgPeakWidth;
+  pic.height = kImgPeakHeight;
+  ASSERT_TRUE(WebPPictureImportRGBA(&pic, kImgPeakData, kImgPeakWidth * 4));
+
+  const int cropped_width = pic.width / 2;
+  const int cropped_height = pic.height / 1;
+  const int cropped_left = (pic.width - cropped_width) / 6;
+  const int cropped_top = (pic.height - cropped_height) / 3;
+  ASSERT_TRUE(WebPPictureCrop(&pic, cropped_left, cropped_top, cropped_width,
+                              cropped_height));
+
+  WebPConfig config = {1,  78.f, 6,  static_cast<WebPImageHint>(3),
+                       0,  0.f,  3,  93,
+                       34, 3,    0,  1,
+                       0,  0,    79, 3,
+                       1,  0,    0,  30,
+                       1,  0,    1,  80,
+                       0,  0,    1,  0,
+                       100};
+  const VP8CPUInfo saved_cpu_info = VP8GetCPUInfo;
+  VP8GetCPUInfo = kCPUInfos[1];
+  WebPMemoryWriter memory_writer;
+  WebPMemoryWriterInit(&memory_writer);
+  pic.writer = WebPMemoryWrite;
+  pic.custom_ptr = &memory_writer;
+  const int encode_ok = WebPEncode(&config, &pic);
+  VP8GetCPUInfo = saved_cpu_info;
+  WebPPictureFree(&pic);
+  if (!encode_ok) WebPMemoryWriterClear(&memory_writer);
+  ASSERT_TRUE(encode_ok);
+
+  WebPDecoderConfig dec_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&dec_config));
+  dec_config.output.colorspace = static_cast<WEBP_CSP_MODE>(9);
+  dec_config.options = {
+      1044690037, -814076429, 0,          503925603,  -129135778,
+      1416295626, 0,          488395839,  524288,     1,
+      1573917569, 487414467,  1639447831, 1696032481, {0, 0, 0, 0, 0}};
+  const VP8StatusCode status =
+      WebPDecode(memory_writer.mem, memory_writer.size, &dec_config);
+  EXPECT_TRUE(status == VP8_STATUS_OK || status == VP8_STATUS_OUT_OF_MEMORY ||
+              status == VP8_STATUS_USER_ABORT ||
+              status == VP8_STATUS_INVALID_PARAM)
+      << "status=" << status;
+  WebPFreeDecBuffer(&dec_config.output);
+  WebPMemoryWriterClear(&memory_writer);
 }

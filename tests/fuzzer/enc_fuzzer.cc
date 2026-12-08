@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -138,82 +137,6 @@ FUZZ_TEST(Enc, EncArbitraryTest)
                  /*use_argb=*/fuzztest::Arbitrary<bool>(),
                  fuzz_utils::ArbitraryWebPConfig(),
                  fuzz_utils::ArbitraryCropOrScaleParams());
-
-// NaN compares false with everything, so it used to pass the range checks of
-// WebPValidateConfig() and reach float to int casts.
-TEST(Enc, ValidateConfigRejectsNaN) {
-  const float kNaN = std::numeric_limits<float>::quiet_NaN();
-  WebPConfig config;
-  ASSERT_TRUE(WebPConfigInit(&config));
-  EXPECT_TRUE(WebPValidateConfig(&config));
-  config.quality = kNaN;
-  EXPECT_FALSE(WebPValidateConfig(&config));
-  ASSERT_TRUE(WebPConfigInit(&config));
-  config.target_PSNR = kNaN;
-  EXPECT_FALSE(WebPValidateConfig(&config));
-
-  for (const int lossless : {0, 1}) {
-    ASSERT_TRUE(WebPConfigInit(&config));
-    config.lossless = lossless;
-    config.quality = kNaN;
-    WebPPicture pic;
-    ASSERT_TRUE(WebPPictureInit(&pic));
-    pic.use_argb = lossless;
-    pic.width = 32;
-    pic.height = 32;
-    ASSERT_TRUE(WebPPictureAlloc(&pic));
-    WebPMemoryWriter writer;
-    WebPMemoryWriterInit(&writer);
-    pic.writer = WebPMemoryWrite;
-    pic.custom_ptr = &writer;
-    EXPECT_FALSE(WebPEncode(&config, &pic));
-    EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_INVALID_CONFIGURATION);
-    WebPMemoryWriterClear(&writer);
-    WebPPictureFree(&pic);
-  }
-}
-
-#if !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
-
-TEST(Enc, PlaneDistortionRejectsOverflowingStride) {
-  std::vector<uint8_t> buf(16, 42);
-  float distortion = 0.f;
-  float result = 0.f;
-  EXPECT_EQ(WebPPlaneDistortion(buf.data(), static_cast<size_t>(-1), buf.data(),
-                                4, 1, 2, 1, 0, &distortion, &result),
-            0);
-  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(),
-                                static_cast<size_t>(PTRDIFF_MAX) + 1, 1, 2, 1,
-                                0, &distortion, &result),
-            0);
-  EXPECT_EQ(
-      WebPPlaneDistortion(buf.data(), static_cast<size_t>(PTRDIFF_MAX),
-                          buf.data(), 4, 1, 2, 1, 2, &distortion, &result),
-      0);
-  EXPECT_EQ(WebPPlaneDistortion(buf.data(), 4, buf.data(), 4, 4, 4, 1, 0,
-                                &distortion, &result),
-            1);
-}
-
-#endif  // !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
-
-TEST(Enc, PictureHasTransparencyRejectsInvalidGeometry) {
-  WebPPicture pic;
-  ASSERT_TRUE(WebPPictureInit(&pic));
-  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
-
-  std::vector<uint32_t> buf(8, 0x80ffffffu);
-  pic.use_argb = 1;
-  pic.width = 4;
-  pic.height = 2;
-  pic.argb = buf.data();
-  pic.argb_stride = 1 << 30;
-  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
-  pic.argb_stride = 2;
-  EXPECT_EQ(WebPPictureHasTransparency(&pic), 0);
-  pic.argb_stride = 4;
-  EXPECT_EQ(WebPPictureHasTransparency(&pic), 1);
-}
 
 namespace {
 

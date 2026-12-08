@@ -335,17 +335,23 @@ endif()
 
 if(WEBP_BUILD_LIBWEBPMUX)
   add_webp_gtest(test_animcarryover imagedec libwebpmux webpdemux)
-  add_webp_gtest(test_mux libwebpmux webpdemux)
   if(BUILD_SHARED_LIBS)
-    # test_animencoder calls internal WebPAnimEncoderRefineRect(), which is
-    # not exported from shared builds of libwebpmux.
+    # test_mux calls internal mux size helpers (ChunkListDiskSize,
+    # MuxImageDiskSize, MuxGetRiffSize, MuxGetSynthesizedSize) and
+    # test_animencoder calls WebPAnimEncoderRefineRect(), which are not
+    # exported from shared builds of libwebpmux.
+    add_webp_gtest(test_mux webpdemux)
+    target_sources(test_mux PRIVATE ${WEBP_MUX_SRCS})
     add_webp_gtest(test_animencoder webpdemux)
     target_sources(test_animencoder PRIVATE ${WEBP_MUX_SRCS})
     if(WEBP_ENABLE_FBOUNDS_SAFETY)
+      target_compile_options(test_mux
+                             PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
       target_compile_options(test_animencoder
                              PRIVATE $<$<COMPILE_LANGUAGE:C>:-fbounds-safety>)
     endif()
   else()
+    add_webp_gtest(test_mux libwebpmux webpdemux)
     add_webp_gtest(test_animencoder libwebpmux webpdemux)
   endif()
   if(WEBP_BUILD_ANIM_UTILS)

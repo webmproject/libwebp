@@ -16,7 +16,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 #include "./fuzz_utils.h"
@@ -80,12 +79,3 @@ End:
 FUZZ_TEST(AnimDecoder, AnimDecoderTest)
     .WithDomains(fuzz_utils::ArbitraryImageWithSeeds(
         fuzz_utils::FuzzSeedFormat::kWebPOnly));
-
-TEST(AnimDecoder, Buganizer498967090) {
-  AnimDecoderTest(std::string(
-      "ALPH\000\000\000\000\000\000\000\000\003\000\000\000\014EBPVP8 "
-      "\030\000\000\0000\001\000\235\001*\002\000\001\000\003\0004%"
-      "\244\000\003~\000*\316\373\224\"AFM\"<0\334\"\231J\002`"
-      "\256\233\233\233\233\272\000\000",
-      72));
-}

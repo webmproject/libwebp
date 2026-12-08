@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/flags/flag.h"
@@ -23,6 +24,8 @@
 #include "gtest/gtest.h"
 #include "src/dec/webpi_dec.h"  // WebPGrabDecBuffer, etc.
 #include "src/webp/decode.h"
+#include "src/webp/encode.h"
+#include "src/webp/types.h"
 #include "tests/file_utils.h"
 #include "tests/test_utils.h"
 
@@ -471,5 +474,91 @@ TEST(AdvAPI, TestBadScalingAPI) {  // Test erroneous scaling calls
 }
 
 #undef TEST_BAD_SCALING
+
+// An 8x3 lossy+alpha WebP whose lossless ALPH stream uses 8-bit paletted
+// decoding (COLOR_INDEXING_TRANSFORM with 2 colors, bundled to 1x3 bytes).
+// Dropping the 14th ALPH byte leaves 96 bits (94 header bits + 2 row symbols),
+// so decoding the 3rd and final row reaches src == src_end while reading 1 bit
+// past EOF (br->eos == 1).
+TEST(AdvancedApi, TruncatedPalettedAlphaAtLastPixel) {
+  // RIFF/WEBP + VP8X (8x3 canvas with alpha) + 14-byte paletted ALPH + VP8.
+  uint8_t webp[] = {
+      'R',  'I',  'F',  'F',  0x4c, 0x00, 0x00, 0x00, 'W',  'E',  'B',  'P',
+      'V',  'P',  '8',  'X',  0x0a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+      0x07, 0x00, 0x00, 0x02, 0x00, 0x00, 'A',  'L',  'P',  'H',  0x0e, 0x00,
+      0x00, 0x00, 0x01, 0x0f, 0x70, 0x80, 0xff, 0x88, 0xfe, 0x87, 0x38, 0x40,
+      0x40, 0x44, 0xc4, 0x00, 'V',  'P',  '8',  ' ',  0x18, 0x00, 0x00, 0x00,
+      0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x0d, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+  // With all 14 ALPH bytes, decoding succeeds.
+  {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    EXPECT_EQ(WebPDecode(webp, sizeof(webp), &config), VP8_STATUS_OK);
+    WebPFreeDecBuffer(&config.output);
+  }
+
+  // Truncate ALPH chunk size from 14 to 13 bytes (the 14th byte becomes the
+  // RIFF padding byte, so the container remains well-formed).
+  webp[34] = 0x0d;
+  {
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    EXPECT_EQ(WebPDecode(webp, sizeof(webp), &config),
+              VP8_STATUS_BITSTREAM_ERROR);
+    WebPFreeDecBuffer(&config.output);
+  }
+}
+
+TEST(AdvancedApi, RejectsIntMinStride) {
+  const uint8_t pixel[4] = {10, 20, 30, 255};
+  uint8_t* webp = nullptr;
+  const size_t webp_size = WebPEncodeLosslessRGBA(pixel, 1, 1, 4, &webp);
+  ASSERT_NE(webp, nullptr);
+  ASSERT_GT(webp_size, 0u);
+
+  const int int_min = std::numeric_limits<int>::min();
+  for (int flip : {0, 1}) {
+    // RGBA external buffer with INT_MIN stride must be rejected.
+    {
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = flip;
+      config.output.colorspace = MODE_RGBA;
+      config.output.is_external_memory = 1;
+      uint8_t out[4] = {0};
+      config.output.u.RGBA.rgba = out;
+      config.output.u.RGBA.stride = int_min;
+      config.output.u.RGBA.size = sizeof(out);
+      EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
+    }
+
+    // YUVA external buffer with INT_MIN stride must also be rejected.
+    {
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = flip;
+      config.output.colorspace = MODE_YUVA;
+      config.output.is_external_memory = 1;
+      uint8_t y = 0, u = 0, v = 0, a = 0;
+      config.output.u.YUVA.y = &y;
+      config.output.u.YUVA.u = &u;
+      config.output.u.YUVA.v = &v;
+      config.output.u.YUVA.a = &a;
+      config.output.u.YUVA.y_size = 1;
+      config.output.u.YUVA.u_size = 1;
+      config.output.u.YUVA.v_size = 1;
+      config.output.u.YUVA.a_size = 1;
+      config.output.u.YUVA.y_stride = int_min;
+      config.output.u.YUVA.u_stride = 1;
+      config.output.u.YUVA.v_stride = 1;
+      config.output.u.YUVA.a_stride = 1;
+      EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
+    }
+  }
+
+  WebPFree(webp);
+}
 
 }  // namespace
