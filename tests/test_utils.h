@@ -26,9 +26,9 @@
 #include "src/dsp/cpu.h"
 #include "src/webp/decode.h"
 
-class WebPPicture;
-class WebPDecBuffer;
-class WebPDecoderConfig;
+struct WebPPicture;
+struct WebPDecBuffer;
+struct WebPDecoderConfig;
 
 struct WebPData;
 
