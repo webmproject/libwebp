@@ -1228,6 +1228,43 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     }
   }
 
+  // Merging 2..8 clusters to 1 omits the histogram_image sub-stream header
+  // (~33 bits for k=2, ~48+3*k bits for k>=3) and skips
+  // HistogramRemapStreaming().
+  if (image_histo->size >= 2 && image_histo->size <= 8) {
+    const int k = image_histo->size;
+    const uint64_t himg_overhead = (uint64_t)(k == 2 ? 33 : 48 + 3 * k)
+                                   << LOG_2_PRECISION_BITS;
+    if (k == 2) {
+      if (HistogramAddEval(
+              image_histo->histograms[1], image_histo->histograms[0],
+              image_histo->histograms[0], (int64_t)himg_overhead)) {
+        HistogramSetRemoveHistogram(image_histo, 1);
+      }
+    } else {
+      // Allocate a fresh histogram rather than reusing tmp_histo, which may
+      // alias one of image_histo->histograms[...] after
+      // HistogramCombineEntropyBin.
+      VP8LHistogram* const merged = VP8LAllocateHistogram(cache_bits);
+      uint64_t sum_cost = image_histo->histograms[0]->bit_cost;
+      if (merged == NULL) {
+        WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
+        goto Error;
+      }
+      HistogramCopy(image_histo->histograms[0], merged);
+      for (i = 1; i < k; ++i) {
+        sum_cost += image_histo->histograms[i]->bit_cost;
+        HistogramAdd(image_histo->histograms[i], merged, merged);
+      }
+      ComputeHistogramCost(merged);
+      if (merged->bit_cost < sum_cost + himg_overhead) {
+        HistogramCopy(merged, image_histo->histograms[0]);
+        image_histo->size = 1;
+      }
+      VP8LFreeHistogram(merged);
+    }
+  }
+
   // Compact surviving clusters and release the full tile set before remapping.
   out_size = image_histo->size;
   assert(out_size >= 1);
