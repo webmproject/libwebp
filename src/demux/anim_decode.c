@@ -47,17 +47,19 @@ struct WebPAnimDecoder {
   WebPDecoderConfig config;  // Decoder config.
   // Note: we use a pointer to a function blending multiple pixels at a time to
   // allow possible inlining of per-pixel blending function.
-  BlendRowFunc blend_func;       // Pointer to the chose blend row function.
-  WebPAnimInfo info;             // Global info about the animation.
-  uint8_t* curr_frame;           // Current canvas (not disposed).
-  uint8_t* prev_frame_disposed;  // Previous canvas (properly disposed).
-  int prev_frame_timestamp;      // Previous frame timestamp (milliseconds).
-  WebPIterator prev_iter;        // Iterator object for previous frame.
-  int prev_frame_was_keyframe;   // True if previous frame was a keyframe.
-  int next_frame;                // Index of the next frame to be decoded
-                                 // (starting from 1).
-  int dirty_x;                   // Bounding box of modified pixels in
-  int dirty_y;                   // curr_frame.
+  BlendRowFunc blend_func;          // Pointer to the chose blend row function.
+  WebPAnimInfo info;                // Global info about the animation.
+  uint8_t* curr_frame;              // Current canvas (not disposed).
+  uint8_t* prev_frame_disposed;     // Saved pixels under current frame rect
+                                    // for alpha blending.
+  size_t prev_frame_disposed_size;  // Byte capacity of prev_frame_disposed.
+  int prev_frame_timestamp;         // Previous frame timestamp (milliseconds).
+  WebPIterator prev_iter;           // Iterator object for previous frame.
+  int prev_frame_was_keyframe;      // True if previous frame was a keyframe.
+  int next_frame;                   // Index of the next frame to be decoded
+                                    // (starting from 1).
+  int dirty_x;                      // Bounding box of modified pixels in
+  int dirty_y;                      // curr_frame.
   int dirty_width;
   int dirty_height;
 };
@@ -144,9 +146,6 @@ WebPAnimDecoder* WebPAnimDecoderNewInternal(
   dec->curr_frame = (uint8_t*)WebPSafeCalloc(
       dec->info.canvas_width * NUM_CHANNELS, dec->info.canvas_height);
   if (dec->curr_frame == NULL) goto Error;
-  dec->prev_frame_disposed = (uint8_t*)WebPSafeCalloc(
-      dec->info.canvas_width * NUM_CHANNELS, dec->info.canvas_height);
-  if (dec->prev_frame_disposed == NULL) goto Error;
 
   WebPAnimDecoderReset(dec);
   return dec;
@@ -171,32 +170,35 @@ static int IsFullFrame(int width, int height, int canvas_width,
 // Clear given frame rectangle to transparent.
 static void ZeroFillFrameRect(uint8_t* buf, int buf_stride, int x_offset,
                               int y_offset, int width, int height) {
-  int j;
   const uint32_t x = (uint32_t)x_offset * NUM_CHANNELS;  // 26 bits
   const uint64_t y = (uint64_t)y_offset * buf_stride;
+  if (width <= 0 || height <= 0) return;
   assert(width * NUM_CHANNELS <= buf_stride);
   buf += y + x;
-  for (j = 0; j < height; ++j) {
+  while (1) {
     WEBP_UNSAFE_MEMSET(buf, 0, width * NUM_CHANNELS);
+    if (--height == 0) break;
     buf += buf_stride;
   }
 }
 
-// Copy given frame rectangle from 'src' to 'dst'.
-static void CopyFrameRect(const uint8_t* src, uint8_t* dst, int buf_stride,
-                          int x_offset, int y_offset, int width, int height) {
-  int j;
+// Copy given frame rectangle from 'src' (stride 'src_stride') into packed
+// 'dst'.
+static void CopyFromCanvasRect(const uint8_t* src, int src_stride, uint8_t* dst,
+                               int x_offset, int y_offset, int width,
+                               int height) {
   const uint32_t x = (uint32_t)x_offset * NUM_CHANNELS;  // 26 bits
-  const uint64_t y = (uint64_t)y_offset * buf_stride;
-  const uint64_t offset = y + x;
-  assert(width * NUM_CHANNELS <= buf_stride);
+  const uint64_t y = (uint64_t)y_offset * src_stride;
+  const int dst_stride = width * NUM_CHANNELS;
+  if (width <= 0 || height <= 0) return;
+  assert(dst_stride <= src_stride);
   assert(src != NULL && dst != NULL);
-  src += offset;
-  dst += offset;
-  for (j = 0; j < height; ++j) {
-    WEBP_UNSAFE_MEMCPY(dst, src, width * NUM_CHANNELS);
-    src += buf_stride;
-    dst += buf_stride;
+  src += y + x;
+  while (1) {
+    WEBP_UNSAFE_MEMCPY(dst, src, dst_stride);
+    if (--height == 0) break;
+    src += src_stride;
+    dst += dst_stride;
   }
 }
 
@@ -397,9 +399,21 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
                         dec->prev_iter.width, dec->prev_iter.height);
     }
     if (iter.blend_method == WEBP_MUX_BLEND) {
-      CopyFrameRect(dec->curr_frame, dec->prev_frame_disposed,
-                    width * NUM_CHANNELS, iter.x_offset, iter.y_offset,
-                    iter.width, iter.height);
+      const uint64_t needed_size =
+          (uint64_t)iter.width * iter.height * NUM_CHANNELS;
+      if ((size_t)needed_size != needed_size) goto Error;
+      if (needed_size > dec->prev_frame_disposed_size) {
+        WebPSafeFree(dec->prev_frame_disposed);
+        dec->prev_frame_disposed = NULL;
+        dec->prev_frame_disposed_size = 0;
+        dec->prev_frame_disposed =
+            (uint8_t*)WebPSafeMalloc(1ULL, (size_t)needed_size);
+        if (dec->prev_frame_disposed == NULL) goto Error;
+        dec->prev_frame_disposed_size = (size_t)needed_size;
+      }
+      CopyFromCanvasRect(dec->curr_frame, width * NUM_CHANNELS,
+                         dec->prev_frame_disposed, iter.x_offset, iter.y_offset,
+                         iter.width, iter.height);
     }
     MergeDirtyRect(dec, iter.x_offset, iter.y_offset, iter.width, iter.height);
   }
@@ -411,7 +425,10 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
     const uint32_t stride = width * NUM_CHANNELS;  // at most 25 + 2 bits
     const uint64_t out_offset = (uint64_t)iter.y_offset * stride +
                                 (uint64_t)iter.x_offset * NUM_CHANNELS;  // 53b
-    const uint64_t size = (uint64_t)iter.height * stride;  // at most 25 + 27b
+    const uint64_t size = (iter.height > 0)
+                              ? (uint64_t)(iter.height - 1) * stride +
+                                    (uint64_t)iter.width * NUM_CHANNELS
+                              : 0;
     WebPDecoderConfig* const config = &dec->config;
     WebPRGBABuffer* const buf = &config->output.u.RGBA;
     if ((size_t)size != size) goto Error;
@@ -436,9 +453,11 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
       int y;
       // Blend transparent pixels with pixels in previous canvas.
       for (y = 0; y < iter.height; ++y) {
-        const size_t offset = (iter.y_offset + y) * width + iter.x_offset;
-        blend_row((uint32_t*)dec->curr_frame + offset,
-                  (uint32_t*)dec->prev_frame_disposed + offset, iter.width);
+        const size_t dst_offset =
+            (size_t)(iter.y_offset + y) * width + iter.x_offset;
+        const size_t src_offset = (size_t)y * iter.width;
+        blend_row((uint32_t*)dec->curr_frame + dst_offset,
+                  (uint32_t*)dec->prev_frame_disposed + src_offset, iter.width);
       }
     } else {
       int y;
@@ -453,14 +472,18 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
         FindBlendRangeAtRow(&iter, &dec->prev_iter, canvas_y, &left1, &width1,
                             &left2, &width2);
         if (width1 > 0) {
-          const size_t offset1 = canvas_y * width + left1;
-          blend_row((uint32_t*)dec->curr_frame + offset1,
-                    (uint32_t*)dec->prev_frame_disposed + offset1, width1);
+          const size_t dst_offset1 = (size_t)canvas_y * width + left1;
+          const size_t src_offset1 =
+              (size_t)y * iter.width + (left1 - iter.x_offset);
+          blend_row((uint32_t*)dec->curr_frame + dst_offset1,
+                    (uint32_t*)dec->prev_frame_disposed + src_offset1, width1);
         }
         if (width2 > 0) {
-          const size_t offset2 = canvas_y * width + left2;
-          blend_row((uint32_t*)dec->curr_frame + offset2,
-                    (uint32_t*)dec->prev_frame_disposed + offset2, width2);
+          const size_t dst_offset2 = (size_t)canvas_y * width + left2;
+          const size_t src_offset2 =
+              (size_t)y * iter.width + (left2 - iter.x_offset);
+          blend_row((uint32_t*)dec->curr_frame + dst_offset2,
+                    (uint32_t*)dec->prev_frame_disposed + src_offset2, width2);
         }
       }
     }

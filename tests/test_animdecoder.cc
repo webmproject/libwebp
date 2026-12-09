@@ -429,6 +429,73 @@ TEST(AnimDecoderAPITest, DirtyRectFullFrameTransition) {
   }
 }
 
+TEST(AnimDecoderAPITest, BlendBufferResizeAndBottomRightSubframe) {
+  constexpr uint32_t kCanvasWidth = 16;
+  constexpr uint32_t kCanvasHeight = 16;
+  std::string body = MakeAnimHeader(kCanvasWidth, kCanvasHeight);
+
+  // Frame 0: 1x1 keyframe at (0, 0), DISPOSE_NONE.
+  AppendANMFFrame(0, 0, 1, 1, 10, 20, 30, 255, WEBP_MUX_DISPOSE_NONE,
+                  WEBP_MUX_NO_BLEND, body);
+  // Frame 1: 2x2 sub-frame at (2, 2), DISPOSE_BACKGROUND, BLEND (allocates
+  // 2x2 blend buffer).
+  AppendANMFFrame(2, 2, 2, 2, 40, 50, 60, 255, WEBP_MUX_DISPOSE_BACKGROUND,
+                  WEBP_MUX_BLEND, body);
+  // Frame 2: 8x8 sub-frame at bottom-right (8, 8), DISPOSE_NONE, BLEND
+  // (grows blend buffer to 8x8, exercises bottom-right buf->size boundary).
+  AppendANMFFrame(8, 8, 8, 8, 100, 110, 120, 255, WEBP_MUX_DISPOSE_NONE,
+                  WEBP_MUX_BLEND, body);
+  // Frame 3: 4x4 sub-frame at (10, 10), DISPOSE_BACKGROUND, NO_BLEND.
+  AppendANMFFrame(10, 10, 4, 4, 20, 30, 40, 255, WEBP_MUX_DISPOSE_BACKGROUND,
+                  WEBP_MUX_NO_BLEND, body);
+  // Frame 4: 8x8 sub-frame at (8, 8), DISPOSE_NONE, BLEND (exercises
+  // FindBlendRangeAtRow with both left1 and left2 around Frame 3's hole).
+  AppendANMFFrame(8, 8, 8, 8, 200, 210, 220, 128, WEBP_MUX_DISPOSE_NONE,
+                  WEBP_MUX_BLEND, body);
+
+  std::string riff;
+  AppendChunk("RIFF", body, riff);
+  const WebPData webp_data = {reinterpret_cast<const uint8_t*>(riff.data()),
+                              riff.size()};
+
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> dec(
+      WebPAnimDecoderNew(&webp_data, nullptr), &WebPAnimDecoderDelete);
+  ASSERT_NE(dec, nullptr);
+
+  const size_t stride = kCanvasWidth * 4;
+  uint8_t* buf = nullptr;
+  int timestamp = 0;
+
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  EXPECT_EQ(100, buf[15 * stride + 15 * 4]);
+  EXPECT_EQ(255, buf[15 * stride + 15 * 4 + 3]);
+
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  // At (8, 8) and (14, 14), Frame 4 blends over Frame 2's opaque (100, 110,
+  // 120).
+  EXPECT_GT(buf[8 * stride + 8 * 4], 100);
+  EXPECT_LT(buf[8 * stride + 8 * 4], 200);
+  EXPECT_EQ(255, buf[8 * stride + 8 * 4 + 3]);
+  EXPECT_GT(buf[14 * stride + 14 * 4], 100);
+  EXPECT_LT(buf[14 * stride + 14 * 4], 200);
+  EXPECT_EQ(255, buf[14 * stride + 14 * 4 + 3]);
+  // On overlapping row y = 10, (8, 10) exercises left1/src_offset1 and
+  // (14, 10) exercises left2/src_offset2 in FindBlendRangeAtRow.
+  EXPECT_GT(buf[10 * stride + 8 * 4], 100);
+  EXPECT_LT(buf[10 * stride + 8 * 4], 200);
+  EXPECT_EQ(255, buf[10 * stride + 8 * 4 + 3]);
+  EXPECT_GT(buf[10 * stride + 14 * 4], 100);
+  EXPECT_LT(buf[10 * stride + 14 * 4], 200);
+  EXPECT_EQ(255, buf[10 * stride + 14 * 4 + 3]);
+  // At (10, 10), Frame 3 was disposed to background so Frame 4 blends over 0.
+  EXPECT_EQ(200, buf[10 * stride + 10 * 4]);
+  EXPECT_EQ(128, buf[10 * stride + 10 * 4 + 3]);
+  EXPECT_EQ(0, WebPAnimDecoderHasMoreFrames(dec.get()));
+}
+
 TEST(AnimDecoder, Buganizer498967090) {
   const std::string blob(
       "ALPH\000\000\000\000\000\000\000\000\003\000\000\000\014EBPVP8 "
