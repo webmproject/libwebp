@@ -86,7 +86,9 @@ shard_should_test() {
   : $((libwebp_test_id += 1))
   if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
     touch "${TEST_SHARD_STATUS_FILE}"
-    local -r total_shards="${TEST_TOTAL_SHARDS:-1}"
+  fi
+  if [[ -n "${TEST_TOTAL_SHARDS:-}" && "${TEST_TOTAL_SHARDS}" -gt 1 ]]; then
+    local -r total_shards="${TEST_TOTAL_SHARDS}"
     local -r shard_index="${TEST_SHARD_INDEX:-0}"
     if [[ "$((libwebp_test_id % total_shards))" -ne "${shard_index}" ]]; then
       echo "${libwebp_test_id} is not a test for our shard, skipping."
