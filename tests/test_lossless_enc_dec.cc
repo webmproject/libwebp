@@ -12,7 +12,9 @@
 //  Verify that encoding a PNG to WebP lossless and decoding it back
 //  reproduces exactly the same image (pixel-by-pixel).
 
+#include <cstddef>
 #include <cstdint>
+#include <ios>
 #include <string>
 
 #include "absl/random/random.h"
@@ -113,4 +115,83 @@ TEST(Lossless, DecodeYUVANonOpaqueRightColumns) {
     }
   }
   WebPFreeDecBuffer(&dec_config.output);
+}
+
+TEST(Lossless, SingleColorFastPath) {
+  constexpr int kWidth = 37;
+  constexpr int kHeight = 29;
+  const struct {
+    uint32_t argb;
+    size_t expected_size;
+  } kColors[] = {
+      {0x00000000u, 28},  // kDirect: all channels <= 1
+      {0xff010101u, 30},  // kDirect: gray with G <= 1, A > 1
+      {0xff808080u, 30},  // kSubGreen: gray with G > 1
+      {0xff123456u, 32},  // kDirect: all channels > 1
+  };
+  const struct {
+    int method;
+    int quality;
+    int near_lossless;
+  } kConfigs[] = {
+      {0, 75, 100},
+      {6, 100, 100},
+      {4, 75, 60},
+  };
+
+  static const union {
+    uint32_t argb;
+    uint8_t bytes[4];
+  } kTestEndian = {0xff000000u};
+  const WEBP_CSP_MODE csp =
+      (kTestEndian.bytes[3] == 255) ? MODE_BGRA : MODE_ARGB;
+
+  for (const auto& color : kColors) {
+    WebPPicture pic;
+    ASSERT_TRUE(WebPPictureInit(&pic));
+    pic.width = kWidth;
+    pic.height = kHeight;
+    pic.use_argb = 1;
+    ASSERT_TRUE(WebPPictureAlloc(&pic));
+    for (int y = 0; y < kHeight; ++y) {
+      for (int x = 0; x < kWidth; ++x) {
+        pic.argb[y * pic.argb_stride + x] = color.argb;
+      }
+    }
+
+    for (const auto& cfg : kConfigs) {
+      std::string enc_str;
+      pic.writer = WebPStringWrite;
+      pic.custom_ptr = &enc_str;
+
+      WebPConfig config;
+      ASSERT_TRUE(WebPConfigInit(&config));
+      config.lossless = 1;
+      config.exact = 1;
+      config.method = cfg.method;
+      config.quality = cfg.quality;
+      config.near_lossless = cfg.near_lossless;
+      ASSERT_TRUE(WebPValidateConfig(&config));
+      ASSERT_EQ(1, WebPEncode(&config, &pic));
+      EXPECT_EQ(enc_str.size(), color.expected_size)
+          << "argb=0x" << std::hex << color.argb << std::dec
+          << " method=" << cfg.method;
+
+      WebPDecoderConfig dec_config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&dec_config));
+      dec_config.output.colorspace = csp;
+      ASSERT_EQ(VP8_STATUS_OK,
+                WebPDecode(reinterpret_cast<const uint8_t*>(enc_str.data()),
+                           enc_str.size(), &dec_config));
+      ASSERT_EQ(pic.width, dec_config.output.width);
+      ASSERT_EQ(pic.height, dec_config.output.height);
+      EXPECT_TRUE(CompareARGBPlane(
+          pic.argb,
+          reinterpret_cast<const uint32_t*>(dec_config.output.u.RGBA.rgba),
+          pic.argb_stride, dec_config.output.u.RGBA.stride >> 2, pic.width,
+          pic.height, /*exact=*/true));
+      WebPFreeDecBuffer(&dec_config.output);
+    }
+    WebPPictureFree(&pic);
+  }
 }
