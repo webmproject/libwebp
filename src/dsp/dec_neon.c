@@ -1033,7 +1033,7 @@ static WEBP_INLINE void TransformPass_NEON(int16x8x2_t* const rows) {
   const int16x8_t D1 = vcombine_s16(d, c);     // D1 = d | c
   const int16x8_t E0 = vqaddq_s16(D0, D1);     // a+d | b+c
   const int16x8_t E_tmp = vqsubq_s16(D0, D1);  // a-d | b-c
-  const int16x8_t E1 = vcombine_s16(vget_high_s16(E_tmp), vget_low_s16(E_tmp));
+  const int16x8_t E1 = vextq_s16(E_tmp, E_tmp, 4);
   Transpose8x2_NEON(E0, E1, rows);
 }
 
