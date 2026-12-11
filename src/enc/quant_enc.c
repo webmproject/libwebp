@@ -1079,6 +1079,12 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
     int best_mode = -1;
     const uint8_t* const src = src0 + VP8Scan[it->i4];
     const uint16_t* const mode_costs = GetCostModeI4(it, rd->modes_i4);
+    const int ctx = it->top_nz[it->i4 & 3] + it->left_nz[it->i4 >> 2];
+    const uint8_t p0 = enc->proba.coeffs[TYPE_I4_AC][0][ctx][0];
+    const score_t r_zero = VP8BitCost(0, p0);
+    // Non-zero blocks always pay VP8BitCost(1, p0) plus >= 256 fixed sign cost.
+    const score_t r_nz = VP8BitCost(1, p0) + 256;
+    const score_t min_r = (r_zero < r_nz) ? r_zero : r_nz;
     uint8_t* best_block = best_blocks + VP8Scan[it->i4];
     uint8_t* tmp_dst = it->yuv_p + I4TMP;  // scratch buffer.
 
@@ -1088,6 +1094,9 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
       VP8ModeScore rd_tmp;
       int16_t tmp_levels[16];
 
+      rd_tmp.H = mode_costs[mode];
+      if ((rd_tmp.H + min_r) * lambda >= rd_i4.score) continue;
+
       // Reconstruct
       rd_tmp.nz = ReconstructIntra4(it, tmp_levels, src, tmp_dst, mode)
                   << it->i4;
@@ -1096,7 +1105,6 @@ static int PickBestIntra4(VP8EncIterator* WEBP_RESTRICT const it,
       rd_tmp.D = VP8SSE4x4(src, tmp_dst);
       rd_tmp.SD =
           tlambda ? MULT_8B(tlambda, VP8TDisto4x4(src, tmp_dst, kWeightY)) : 0;
-      rd_tmp.H = mode_costs[mode];
 
       // Add flatness penalty, to avoid flat area to be mispredicted
       // by a complex mode.
