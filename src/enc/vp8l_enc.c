@@ -372,30 +372,6 @@ WEBP_NODISCARD static int EncoderAnalyze(
     enc->palette_size = 0;
   }
 
-  if (use_palette && enc->palette_size == 1) {
-    const uint32_t c = enc->palette_sorted[0];
-    const uint32_t g = (c >> 8) & 0xff;
-    // Encode 1-color images directly as pure literals (kLZ77None): kSubGreen
-    // for gray with G > 1 (zeros out R and B to save 11 bits -> 30 bytes), and
-    // kDirect otherwise (28..32 bytes).
-    if (((c >> 16) & 0xff) == g && (c & 0xff) == g && g > 1) {
-      crunch_configs[0].entropy_idx = kSubGreen;
-      *red_and_blue_transformed_always_zero = 1;
-    } else {
-      crunch_configs[0].entropy_idx = kDirect;
-      *red_and_blue_transformed_always_zero = 0;
-    }
-    crunch_configs[0].palette_sorting_type = kUnusedPalette;
-    crunch_configs[0].sub_configs_size = 1;
-    crunch_configs[0].sub_configs[0].lz77 = kLZ77None;
-    crunch_configs[0].sub_configs[0].do_no_cache = 0;
-    *crunch_configs_size = 1;
-    enc->histo_bits = MAX_HUFFMAN_BITS;
-    enc->predictor_transform_bits = MAX_TRANSFORM_BITS;
-    enc->cross_color_transform_bits = MAX_TRANSFORM_BITS;
-    return 1;
-  }
-
   // Empirical bit sizes.
   enc->histo_bits = GetHistoBits(method, use_palette, pic->width, pic->height);
   transform_bits = GetTransformBits(method, enc->histo_bits);
@@ -929,10 +905,12 @@ WEBP_NODISCARD static int EncodeImageInternal(
   VP8LHistogramSet* histogram_image = NULL;
   uint32_t i, histogram_image_size = 0;
   size_t bit_array_size = 0;
-  HuffmanTree* huff_tree = NULL;
+  HuffmanTree* const huff_tree = (HuffmanTree*)WebPSafeMalloc(
+      3ULL * CODE_LENGTH_CODES, sizeof(*huff_tree));
   HuffmanTreeToken* tokens = NULL;
   HuffmanTreeCode* huffman_codes = NULL;
-  uint32_t* histogram_argb = NULL;
+  uint32_t* const histogram_argb = (uint32_t*)WebPSafeMalloc(
+      histogram_image_xysize, sizeof(*histogram_argb));
   int sub_configs_idx;
   int cache_bits_init, write_histogram_image;
   VP8LBitWriter bw_init = *bw, bw_best;
@@ -944,35 +922,6 @@ WEBP_NODISCARD static int EncodeImageInternal(
   assert(hdr_size != NULL);
   assert(data_size != NULL);
 
-  if (config->sub_configs_size == 1 &&
-      config->sub_configs[0].lz77 == kLZ77None) {
-    // Fast path for 1-color images (all pixels equal argb[0], no LZ77):
-    // emit color_cache=0, histogram_image=0, 4 single-symbol trees (G, R, B,
-    // A), and an empty distance tree, with 0 image data bits.
-    static const int kChannelShifts[4] = {8, 16, 0, 24};
-    const uint32_t c = argb[0];
-    int ch;
-    VP8LPutBits(bw, 0, 1);  // No color cache.
-    VP8LPutBits(bw, 0, 1);  // No histogram image.
-    for (ch = 0; ch < 4; ++ch) {
-      const uint32_t sym = (c >> kChannelShifts[ch]) & 0xff;
-      if (sym <= 1) {
-        VP8LPutBits(bw, 0x01U | (sym << 3), 4);
-      } else {
-        VP8LPutBits(bw, 0x05U | (sym << 3), 11);
-      }
-    }
-    VP8LPutBits(bw, 0x01U, 4);  // Empty distance tree.
-    if (bw->error) {
-      WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
-      return 0;
-    }
-    *cache_bits = 0;
-    *hdr_size = (int)(VP8LBitWriterNumBytes(bw) - init_byte_position);
-    *data_size = 0;
-    return WebPReportProgress(pic, percent_start + remaining_percent, percent);
-  }
-
   memset(&hash_chain_histogram, 0, sizeof(hash_chain_histogram));
   if (!VP8LBitWriterInit(&bw_best, 0)) {
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
@@ -980,10 +929,6 @@ WEBP_NODISCARD static int EncodeImageInternal(
   }
 
   // Make sure we can allocate the different objects.
-  huff_tree = (HuffmanTree*)WebPSafeMalloc(3ULL * CODE_LENGTH_CODES,
-                                           sizeof(*huff_tree));
-  histogram_argb = (uint32_t*)WebPSafeMalloc(histogram_image_xysize,
-                                             sizeof(*histogram_argb));
   if (huff_tree == NULL || histogram_argb == NULL ||
       !VP8LHashChainInit(&hash_chain_histogram, histogram_image_xysize)) {
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
