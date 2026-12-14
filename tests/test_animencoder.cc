@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -909,4 +910,195 @@ TEST(AnimEncoderRefineRect, PaddedStride) {
   EXPECT_EQ(y_a, y_b);
   EXPECT_EQ(w_a, w_b);
   EXPECT_EQ(h_a, h_b);
+}
+
+namespace {
+
+int AbortProgressHookForSplit(int /*percent*/, const WebPPicture* /*pic*/) {
+  return 0;  // Simulate user abort during CacheFrame().
+}
+
+void AllocSolidArgbPicture(int width, int height, uint32_t argb,
+                           WebPPicture* pic) {
+  ASSERT_TRUE(WebPPictureInit(pic));
+  pic->use_argb = 1;
+  pic->width = width;
+  pic->height = height;
+  ASSERT_TRUE(WebPPictureAlloc(pic));
+  for (int y = 0; y < pic->height; ++y) {
+    for (int x = 0; x < pic->width; ++x) {
+      pic->argb[y * pic->argb_stride + x] = argb;
+    }
+  }
+}
+
+}  // namespace
+
+TEST(AnimEncoderAPITest, SplitAbortAndLargeAverageDurationNoOOB) {
+  // Reproduces heap buffer overflow in IncreasePreviousDuration() when
+  // a will_split frame aborts in CacheFrame() leaving delta_time / (n-1)
+  // >= MAX_DURATION, followed by WebPAnimEncoderAssemble() and repeated calls.
+  for (int lossless : {0, 1}) {
+    WebPAnimEncoderOptions opts;
+    ASSERT_TRUE(WebPAnimEncoderOptionsInit(&opts));
+    std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+        WebPAnimEncoderNew(4, 4, &opts), WebPAnimEncoderDelete);
+    ASSERT_NE(enc, nullptr);
+
+    WebPConfig cfg;
+    ASSERT_TRUE(WebPConfigInit(&cfg));
+    cfg.lossless = lossless;
+
+    WebPPicture p0, p1, p2;
+    AllocSolidArgbPicture(4, 4, 0xff112233u, &p0);
+    AllocSolidArgbPicture(4, 4, 0xff112233u, &p1);
+    AllocSolidArgbPicture(4, 4, 0xff445566u, &p2);
+    p2.progress_hook = AbortProgressHookForSplit;
+
+    EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &p0, 0, &cfg));
+    EXPECT_TRUE(WebPAnimEncoderAdd(enc.get(), &p1, 10000000, &cfg));
+    // Triggers will_split=1, then aborts inside CacheFrame().
+    EXPECT_FALSE(WebPAnimEncoderAdd(enc.get(), &p2, 20000000, &cfg));
+
+    // Repeated Assemble calls must clamp average_duration and never overflow
+    // enc->encoded_frames[].
+    for (int iter = 0; iter < 3; ++iter) {
+      WebPData out;
+      WebPDataInit(&out);
+      EXPECT_TRUE(WebPAnimEncoderAssemble(enc.get(), &out));
+      EXPECT_GT(out.size, 0u);
+      WebPDataClear(&out);
+    }
+
+    WebPPictureFree(&p0);
+    WebPPictureFree(&p1);
+    WebPPictureFree(&p2);
+  }
+}
+
+TEST(AnimEncoderAPITest, RepeatedSplitAbortsExceedingIntMaxDelta) {
+  // Drive prev_timestamp - first_timestamp well past INT_MAX via repeated
+  // aborted will_split frames so double->int cast in Assemble() is exercised.
+  WebPAnimEncoderOptions opts;
+  ASSERT_TRUE(WebPAnimEncoderOptionsInit(&opts));
+  std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+      WebPAnimEncoderNew(4, 4, &opts), WebPAnimEncoderDelete);
+  ASSERT_NE(enc, nullptr);
+
+  WebPConfig cfg;
+  ASSERT_TRUE(WebPConfigInit(&cfg));
+  cfg.lossless = 1;
+
+  WebPPicture p0, p1, p2;
+  AllocSolidArgbPicture(4, 4, 0xff010203u, &p0);
+  AllocSolidArgbPicture(4, 4, 0xff010203u, &p1);
+  AllocSolidArgbPicture(4, 4, 0xffaabbccu, &p2);
+  p2.progress_hook = AbortProgressHookForSplit;
+
+  int ts = std::numeric_limits<int>::min() + 100;
+  ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), &p0, ts, &cfg));
+  ts += 10000000;
+  ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), &p1, ts, &cfg));
+
+  // Push delta_time > 2^31 by repeating aborted split additions.
+  for (int i = 0; i < 250; ++i) {
+    ts += 10000000;
+    EXPECT_FALSE(WebPAnimEncoderAdd(enc.get(), &p2, ts, &cfg));
+  }
+
+  WebPData out;
+  WebPDataInit(&out);
+  EXPECT_TRUE(WebPAnimEncoderAssemble(enc.get(), &out));
+  EXPECT_GT(out.size, 0u);
+  WebPDataClear(&out);
+
+  WebPPictureFree(&p0);
+  WebPPictureFree(&p1);
+  WebPPictureFree(&p2);
+}
+
+TEST(AnimEncoderAPITest, TinyLossyCanvasAndFullCanvasFlatten) {
+  // Exercises FlattenSimilarBlocks() on < 8x8 canvases (no OOB pointer
+  // formation when no aligned 8x8 blocks exist) and on 16x16 / 24x24 canvases
+  // where the block loop runs to the final row and marks carryover_mask_block.
+  for (int dim : {1, 3, 7, 8, 16, 24}) {
+    WebPAnimEncoderOptions opts;
+    ASSERT_TRUE(WebPAnimEncoderOptionsInit(&opts));
+    opts.minimize_size = 1;
+    opts.allow_mixed = 1;
+    std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+        WebPAnimEncoderNew(dim, dim, &opts), WebPAnimEncoderDelete);
+    ASSERT_NE(enc, nullptr);
+
+    WebPConfig cfg;
+    ASSERT_TRUE(WebPConfigInit(&cfg));
+    cfg.lossless = 0;
+    cfg.quality = 75.f;
+
+    WebPPicture f0, f1;
+    AllocSolidArgbPicture(dim, dim, 0xff204060u, &f0);
+    AllocSolidArgbPicture(dim, dim, 0xff204060u, &f1);
+    f1.argb[0] = 0xff305070u;
+    f1.argb[(dim - 1) * f1.argb_stride + (dim - 1)] = 0xffe0c0a0u;
+
+    ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), &f0, 0, &cfg));
+    ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), &f1, 100, &cfg));
+    ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), nullptr, 200, nullptr));
+
+    WebPData out;
+    WebPDataInit(&out);
+    ASSERT_TRUE(WebPAnimEncoderAssemble(enc.get(), &out));
+    EXPECT_GT(out.size, 0u);
+    WebPDataClear(&out);
+
+    WebPPictureFree(&f0);
+    WebPPictureFree(&f1);
+  }
+}
+
+TEST(AnimEncoderAPITest, SingleFrameOffsetSubframeDecodeOntoCanvas) {
+  // Single-frame animation with an opaque bottom-right pixel on a transparent
+  // canvas produces a single ANMF subframe with non-zero (x_offset, y_offset),
+  // exercising OptimizeSingleFrame() -> FrameToFullCanvas() ->
+  // DecodeFrameOntoCanvas().
+  for (int dim : {3, 4, 7, 8, 15, 16}) {
+    WebPAnimEncoderOptions opts;
+    ASSERT_TRUE(WebPAnimEncoderOptionsInit(&opts));
+    opts.minimize_size = 1;
+    std::unique_ptr<WebPAnimEncoder, decltype(&WebPAnimEncoderDelete)> enc(
+        WebPAnimEncoderNew(dim, dim, &opts), WebPAnimEncoderDelete);
+    ASSERT_NE(enc, nullptr);
+
+    WebPConfig cfg;
+    ASSERT_TRUE(WebPConfigInit(&cfg));
+    cfg.lossless = 1;
+
+    WebPPicture f0;
+    AllocSolidArgbPicture(dim, dim, 0x00000000u, &f0);
+    f0.argb[(dim - 1) * f0.argb_stride + (dim - 1)] = 0xffe0c0a0u;
+
+    ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), &f0, 0, &cfg));
+    ASSERT_TRUE(WebPAnimEncoderAdd(enc.get(), nullptr, 100, nullptr));
+
+    WebPData out;
+    WebPDataInit(&out);
+    ASSERT_TRUE(WebPAnimEncoderAssemble(enc.get(), &out));
+    ASSERT_GT(out.size, 0u);
+
+    int w = 0, h = 0;
+    std::unique_ptr<uint8_t, decltype(&WebPFree)> rgba(
+        WebPDecodeRGBA(out.bytes, out.size, &w, &h), WebPFree);
+    ASSERT_NE(rgba, nullptr);
+    EXPECT_EQ(w, dim);
+    EXPECT_EQ(h, dim);
+    const size_t last = (static_cast<size_t>(dim) * dim - 1) * 4;
+    EXPECT_EQ(rgba.get()[3], 0x00u);
+    EXPECT_EQ(rgba.get()[last + 0], 0xe0u);
+    EXPECT_EQ(rgba.get()[last + 1], 0xc0u);
+    EXPECT_EQ(rgba.get()[last + 2], 0xa0u);
+    EXPECT_EQ(rgba.get()[last + 3], 0xffu);
+
+    WebPDataClear(&out);
+    WebPPictureFree(&f0);
+  }
 }

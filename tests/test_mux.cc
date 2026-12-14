@@ -1108,3 +1108,62 @@ TEST(MuxDemuxApi, AssembleMultipleChunksAndFrames) {
     }
   }
 }
+
+TEST(MuxDemuxApi, MkFourCCNonAsciiBytesNoSignExtension) {
+  EXPECT_EQ(MKFOURCC('\x80', 'A', 'B', 'C'), 0x43424180u);
+  EXPECT_EQ(MKFOURCC('A', '\x80', 'B', 'C'), 0x43428041u);
+  EXPECT_EQ(MKFOURCC('A', 'B', '\x80', 'C'), 0x43804241u);
+  EXPECT_EQ(MKFOURCC('A', 'B', 'C', '\x80'), 0x80434241u);
+  EXPECT_EQ(MKFOURCC('\xff', '\xfe', '\xfd', '\xfc'), 0xfcfdfeffu);
+}
+
+TEST(MuxDemuxApi, MuxChunkNonAsciiFourCCRoundTrip) {
+  static const uint8_t kImg1x1[] = {0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00,
+                                    0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+                                    0x38, 0x4c, 0x08, 0x00, 0x00, 0x00, 0x2f,
+                                    0x00, 0x00, 0x00, 0x10, 0x88, 0x88, 0x08};
+  const WebPData img = {kImg1x1, sizeof(kImg1x1)};
+  const uint8_t payload[4] = {1, 2, 3, 4};
+  const WebPData chunk = {payload, sizeof(payload)};
+
+  const char kCases[][4] = {
+      {'\x80', 'A', 'B', 'C'},          {'A', '\x80', 'B', 'C'},
+      {'A', 'B', '\x80', 'C'},          {'A', 'B', 'C', '\x80'},
+      {'\xfe', '\x81', '\x90', '\xff'},
+  };
+
+  for (const auto& fourcc : kCases) {
+    std::unique_ptr<WebPMux, decltype(&WebPMuxDelete)> mux(WebPMuxNew(),
+                                                           WebPMuxDelete);
+    ASSERT_NE(mux, nullptr);
+    ASSERT_EQ(WebPMuxSetImage(mux.get(), &img, /*copy_data=*/1), WEBP_MUX_OK);
+    ASSERT_EQ(WebPMuxSetChunk(mux.get(), fourcc, &chunk, /*copy_data=*/1),
+              WEBP_MUX_OK);
+
+    WebPData assembled;
+    WebPDataInit(&assembled);
+    ASSERT_EQ(WebPMuxAssemble(mux.get(), &assembled), WEBP_MUX_OK);
+    ASSERT_GE(assembled.size, 12u);
+
+    // Verify exact raw FourCC bytes at the trailing chunk header.
+    const uint8_t* const tag_bytes = assembled.bytes + assembled.size - 12;
+    EXPECT_EQ(tag_bytes[0], static_cast<uint8_t>(fourcc[0]));
+    EXPECT_EQ(tag_bytes[1], static_cast<uint8_t>(fourcc[1]));
+    EXPECT_EQ(tag_bytes[2], static_cast<uint8_t>(fourcc[2]));
+    EXPECT_EQ(tag_bytes[3], static_cast<uint8_t>(fourcc[3]));
+
+    // Round-trip via WebPMuxCreate + WebPMuxGetChunk + WebPMuxDeleteChunk.
+    std::unique_ptr<WebPMux, decltype(&WebPMuxDelete)> parsed(
+        WebPMuxCreate(&assembled, /*copy_data=*/1), WebPMuxDelete);
+    ASSERT_NE(parsed, nullptr);
+    WebPData got;
+    WebPDataInit(&got);
+    ASSERT_EQ(WebPMuxGetChunk(parsed.get(), fourcc, &got), WEBP_MUX_OK);
+    ASSERT_EQ(got.size, sizeof(payload));
+    EXPECT_EQ(std::memcmp(got.bytes, payload, sizeof(payload)), 0);
+    EXPECT_EQ(WebPMuxDeleteChunk(parsed.get(), fourcc), WEBP_MUX_OK);
+    EXPECT_EQ(WebPMuxGetChunk(parsed.get(), fourcc, &got), WEBP_MUX_NOT_FOUND);
+
+    WebPDataClear(&assembled);
+  }
+}

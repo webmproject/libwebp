@@ -780,16 +780,16 @@ WEBP_NODISCARD static int FlattenSimilarBlocks(const WebPPicture* const src,
   const int y_end = (rect->y_offset + rect->height) & ~(block_size - 1);
   const int x_start = (rect->x_offset + block_size) & ~(block_size - 1);
   const int x_end = (rect->x_offset + rect->width) & ~(block_size - 1);
-  // carryover_mask spans over the rect part of the canvas.
-  uint8_t* carryover_mask_row =
-      carryover_mask + (ptrdiff_t)(y_start - rect->y_offset) * rect->width +
-      (x_start - rect->x_offset);
   assert(src != NULL && dst != NULL && rect != NULL);
   assert(src->width == dst->width && src->height == dst->height);
   assert((block_size & (block_size - 1)) == 0);  // must be a power of 2
+  if (y_start >= y_end || x_start >= x_end) return 0;
   // Iterate over each block and count similar pixels.
   for (j = y_start; j < y_end; j += block_size) {
-    uint8_t* carryover_mask_block = carryover_mask_row;
+    // carryover_mask spans over the rect part of the canvas.
+    uint8_t* carryover_mask_block =
+        carryover_mask + (ptrdiff_t)(j - rect->y_offset) * rect->width +
+        (x_start - rect->x_offset);
     for (i = x_start; i < x_end; i += block_size) {
       int cnt = 0;
       int avg_r = 0, avg_g = 0, avg_b = 0;
@@ -827,7 +827,6 @@ WEBP_NODISCARD static int FlattenSimilarBlocks(const WebPPicture* const src,
       }
       carryover_mask_block += block_size;
     }
-    carryover_mask_row += (ptrdiff_t)block_size * rect->width;
   }
   return modified;
 }
@@ -1139,6 +1138,8 @@ static WebPEncodingError GenerateCandidates(
 #undef MIN_COLORS_LOSSY
 #undef MAX_COLORS_LOSSLESS
 
+WEBP_NODISCARD static int FlushFrames(WebPAnimEncoder* const enc);
+
 WEBP_NODISCARD static int IncreasePreviousDuration(WebPAnimEncoder* const enc,
                                                    int duration) {
   const size_t position = enc->count - 1;
@@ -1174,7 +1175,19 @@ WEBP_NODISCARD static int IncreasePreviousDuration(WebPAnimEncoder* const enc,
     const WebPData lossy_1x1 = {lossy_1x1_bytes, sizeof(lossy_1x1_bytes)};
     const int can_use_lossless =
         (enc->last_config.lossless || enc->options.allow_mixed);
-    EncodedFrame* const curr_enc_frame = GetFrame(enc, enc->count);
+    EncodedFrame* curr_enc_frame;
+    if (enc->start + enc->count >= enc->size) {
+      if (enc->keyframe != KEYFRAME_NONE) {
+        // Freeze the already chosen keyframe before flushing previous frames.
+        enc->count_since_key_frame = (int)enc->count - 1 - enc->keyframe;
+        enc->best_delta = DELTA_INFINITY;
+        enc->keyframe = KEYFRAME_NONE;
+      }
+      enc->flush_count = enc->count - 1;
+      if (!FlushFrames(enc)) return 0;
+    }
+    assert(enc->start + enc->count < enc->size);
+    curr_enc_frame = GetFrame(enc, enc->count);
     curr_enc_frame->is_key_frame = 0;
     curr_enc_frame->sub_frame.id = WEBP_CHUNK_ANMF;
     curr_enc_frame->sub_frame.x_offset = 0;
@@ -1589,6 +1602,7 @@ End:
 }
 
 WEBP_NODISCARD static int FlushFrames(WebPAnimEncoder* const enc) {
+  int ok = 1;
   while (enc->flush_count > 0) {
     WebPMuxError err;
     EncodedFrame* const curr = GetFrame(enc, 0);
@@ -1598,7 +1612,8 @@ WEBP_NODISCARD static int FlushFrames(WebPAnimEncoder* const enc) {
     err = WebPMuxPushFrame(enc->mux, info, 1);
     if (err != WEBP_MUX_OK) {
       MarkError2(enc, "ERROR adding frame. WebPMuxError", err);
-      return 0;
+      ok = 0;
+      break;
     }
     if (enc->options.verbose) {
       fprintf(stderr, "INFO: Added frame. offset:%d,%d dispose:%d blend:%d\n",
@@ -1627,7 +1642,7 @@ WEBP_NODISCARD static int FlushFrames(WebPAnimEncoder* const enc) {
   } else if (enc->count == 0) {
     enc->start = 0;
   }
-  return 1;
+  return ok;
 }
 
 #undef DELTA_INFINITY
@@ -1719,7 +1734,9 @@ int WebPAnimEncoderAdd(WebPAnimEncoder* enc, WebPPicture* frame, int timestamp,
       if (frame != NULL) {
         frame->error_code = VP8_ENC_ERROR_OUT_OF_MEMORY;
       }
-      MarkError(enc, "ERROR adding frame: Out of memory");
+      if (enc->error_str[0] == '\0') {
+        MarkError(enc, "ERROR adding frame: Out of memory");
+      }
       return 0;
     }
     // IncreasePreviousDuration() may add a frame to avoid exceeding
@@ -1747,22 +1764,21 @@ int WebPAnimEncoderAdd(WebPAnimEncoder* enc, WebPPicture* frame, int timestamp,
   assert(enc->curr_canvas_copy_modified == 1);
   CopyCurrentCanvas(enc);
 
-  ok = CacheFrame(enc, &config) && FlushFrames(enc);
-  if (!ok && frame->error_code == VP8_ENC_OK) {
-    frame->error_code = VP8_ENC_ERROR_OUT_OF_MEMORY;
-  }
+  {
+    const int cached = CacheFrame(enc, &config);
+    ok = cached && FlushFrames(enc);
+    if (!ok && frame->error_code == VP8_ENC_OK) {
+      frame->error_code = VP8_ENC_ERROR_OUT_OF_MEMORY;
+    }
 
-  enc->curr_canvas = NULL;
-  enc->curr_canvas_copy.progress_hook = NULL;
-  enc->curr_canvas_copy.user_data = NULL;
-  enc->curr_canvas_copy.use_argb = 1;
-  enc->curr_canvas_copy_modified = 1;
-  if (ok) {
-    enc->prev_timestamp = timestamp;
-  } else if (!enc->is_first_frame) {
-    if (will_split) {
+    enc->curr_canvas = NULL;
+    enc->curr_canvas_copy.progress_hook = NULL;
+    enc->curr_canvas_copy.user_data = NULL;
+    enc->curr_canvas_copy.use_argb = 1;
+    enc->curr_canvas_copy_modified = 1;
+    if (ok || will_split || cached) {
       enc->prev_timestamp = timestamp;
-    } else {
+    } else if (!enc->is_first_frame) {
       EncodedFrame* const prev_enc_frame = GetFrame(enc, enc->count - 1);
       prev_enc_frame->sub_frame.duration = prev_duration;
       prev_enc_frame->key_frame.duration = prev_duration;
@@ -1803,7 +1819,8 @@ WEBP_NODISCARD static int DecodeFrameOntoCanvas(
   config.output.u.RGBA.rgba = (uint8_t*)sub_image.argb;
   config.output.u.RGBA.stride = sub_image.argb_stride * 4;
   config.output.u.RGBA.size =
-      (size_t)config.output.u.RGBA.stride * sub_image.height;
+      (size_t)config.output.u.RGBA.stride * (sub_image.height - 1) +
+      (size_t)sub_image.width * 4;
 
   if (WebPDecode(bounded_bytes, image->size, &config) != VP8_STATUS_OK) {
     return 0;
@@ -1914,9 +1931,13 @@ int WebPAnimEncoderAssemble(WebPAnimEncoder* enc, WebPData* webp_data) {
     // set duration of the last frame to be avg of durations of previous frames.
     const double delta_time =
         (uint32_t)enc->prev_timestamp - enc->first_timestamp;
-    const int average_duration = (int)(delta_time / (enc->in_frame_count - 1));
+    const double avg = delta_time / (enc->in_frame_count - 1);
+    const int average_duration =
+        (avg >= MAX_DURATION) ? (MAX_DURATION - 1) : (int)avg;
     if (!IncreasePreviousDuration(enc, average_duration)) {
-      MarkError(enc, "ERROR assembling: Out of memory");
+      if (enc->error_str[0] == '\0') {
+        MarkError(enc, "ERROR assembling: Out of memory");
+      }
       return 0;
     }
   }
