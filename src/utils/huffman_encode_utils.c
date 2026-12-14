@@ -127,7 +127,8 @@ static void OptimizeHuffmanForRle(int length,
 
 // A comparer function for two Huffman trees: sorts first by 'total count'
 // (more comes first), and then by 'value' (more comes first).
-static int CompareHuffmanTrees(const void* ptr1, const void* ptr2) {
+static int CompareHuffmanTrees(const void* WEBP_SINGLE ptr1,
+                               const void* WEBP_SINGLE ptr2) {
   const HuffmanTree* const t1 = (const HuffmanTree*)ptr1;
   const HuffmanTree* const t2 = (const HuffmanTree*)ptr2;
   if (t1->total_count > t2->total_count) {

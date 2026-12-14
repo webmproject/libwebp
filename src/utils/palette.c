@@ -31,7 +31,8 @@ WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
 
 // Palette reordering for smaller sum of deltas (and for smaller storage).
 
-static int PaletteCompareColorsForQsort(const void* p1, const void* p2) {
+static int PaletteCompareColorsForQsort(const void* WEBP_SINGLE p1,
+                                        const void* WEBP_SINGLE p2) {
   const uint32_t a = WebPMemToUint32((uint8_t*)p1);
   const uint32_t b = WebPMemToUint32((uint8_t*)p2);
   assert(a != b);
