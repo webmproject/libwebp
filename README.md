@@ -44,7 +44,7 @@ See the [APIs documentation](doc/api.md), and API usage examples in the
 
 Please report all bugs in the WebP component of the
 [issue tracker](https://issues.webmproject.org/issues/new?component=1618983&template=2023995).
-For security reports, select 'Security report' from the Template dropdown.
+For security reports, see the [security policy](SECURITY.md).
 
 Patches welcome! See [how to contribute](CONTRIBUTING.md).
 
