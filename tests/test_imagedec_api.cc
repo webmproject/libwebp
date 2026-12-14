@@ -9,18 +9,27 @@
 //
 // Tests for imageio/dec API.
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>  // NOLINT(build/c++17)
+#include <limits>
 #include <string>
+#include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "gtest/gtest.h"
 #include "imageio/image_dec.h"
+#include "imageio/image_enc.h"
 #include "imageio/imageio_util.h"
 #include "imageio/metadata.h"
+#include "imageio/pnmdec.h"
+#include "src/webp/decode.h"
 #include "src/webp/encode.h"
 #include "src/webp/types.h"
 #include "tests/file_utils.h"
@@ -249,6 +258,203 @@ TEST(ImageDec, ReadImage) {
       WebPPictureFree(&picture);
     }
   }
+}
+
+class ScopedTempFile {
+ public:
+  explicit ScopedTempFile(const char* name)
+      : path_((std::filesystem::path(::testing::TempDir()) / name).string()),
+        file_(std::fopen(path_.c_str(), "wb+")) {}
+  ~ScopedTempFile() {
+    if (file_ != nullptr) std::fclose(file_);
+    std::remove(path_.c_str());
+  }
+  FILE* get() const { return file_; }
+
+ private:
+  std::string path_;
+  FILE* file_;
+};
+
+WebPDecBuffer MakeRGBBuffer(WEBP_CSP_MODE mode, int width, int height,
+                            uint8_t* ptr, int stride, size_t size) {
+  WebPDecBuffer buf;
+  EXPECT_TRUE(WebPInitDecBuffer(&buf));
+  buf.colorspace = mode;
+  buf.width = width;
+  buf.height = height;
+  buf.is_external_memory = 1;
+  buf.u.RGBA.rgba = ptr;
+  buf.u.RGBA.stride = stride;
+  buf.u.RGBA.size = size;
+  return buf;
+}
+
+TEST(ImageDecApi, CheckSizeArgumentsOverflowRejectsWrapAndNegative) {
+  // Previously, 4 * ((SIZE_MAX / 4) + 1) wrapped to 0 and returned 1.
+  const size_t wrap_height = (std::numeric_limits<size_t>::max() / 4) + 1;
+  EXPECT_FALSE(ImgIoUtilCheckSizeArgumentsOverflow(4, wrap_height));
+  // Previously, (uint64_t)(int)-4 sign-extended to 0xfffffffffffffffc and
+  // passed ((uint64_t)(int)stride == stride) returning 1.
+  EXPECT_FALSE(ImgIoUtilCheckSizeArgumentsOverflow(
+      static_cast<uint64_t>(static_cast<int>(-4)), 1));
+  EXPECT_FALSE(ImgIoUtilCheckSizeArgumentsOverflow(
+      static_cast<uint64_t>(INT_MAX) + 1, 1));
+  EXPECT_TRUE(ImgIoUtilCheckSizeArgumentsOverflow(4096, 1024));
+  EXPECT_TRUE(ImgIoUtilCheckSizeArgumentsOverflow(0, 1024));
+}
+
+TEST(ImageDecApi, CopyPlaneGuardsNullZeroAndFlippedStrides) {
+  uint8_t src[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  uint8_t dst[12];
+  std::memset(dst, 0xee, sizeof(dst));
+
+  ImgIoUtilCopyPlane(nullptr, 4, dst, 4, 4, 3);
+  ImgIoUtilCopyPlane(src, 4, nullptr, 4, 4, 3);
+  ImgIoUtilCopyPlane(src, 4, dst, 4, 0, 3);
+  ImgIoUtilCopyPlane(src, 4, dst, 4, 4, 0);
+  ImgIoUtilCopyPlane(src, 4, dst, 4, -4, 3);
+  for (uint8_t b : dst) {
+    EXPECT_EQ(b, 0xeeu);
+  }
+
+  // Negative strides on exact-sized buffers must not step before base.
+  ImgIoUtilCopyPlane(src + 8, -4, dst + 8, -4, 4, 3);
+  EXPECT_EQ(std::memcmp(src, dst, sizeof(src)), 0);
+}
+
+TEST(ImageDecApi, WritersRejectNullUnionConfusionAndWrongBpp) {
+  ScopedTempFile tmp("imagedec_api_writers_reject.tmp");
+  ASSERT_NE(tmp.get(), nullptr);
+
+  uint8_t px[128];
+  std::memset(px, 0x11, 32);
+  std::memset(px + 32, 0xcc, 96);
+
+  // NULL pixel pointer in WebPWritePNG previously crashed with SIGSEGV.
+  WebPDecBuffer null_rgba = MakeRGBBuffer(MODE_RGBA, 4, 4, nullptr, 16, 64);
+#if !defined(HAVE_WINCODEC_H)
+  EXPECT_FALSE(WebPWritePNG(tmp.get(), &null_rgba));
+#endif
+  EXPECT_FALSE(WebPWritePPM(tmp.get(), &null_rgba));
+  EXPECT_FALSE(WebPWritePAM(tmp.get(), &null_rgba));
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &null_rgba));
+  EXPECT_FALSE(WebPWriteTIFF(tmp.get(), &null_rgba));
+
+  // Union type confusion: YUV writers must reject RGB buffers and vice versa.
+  WebPDecBuffer rgba_buf = MakeRGBBuffer(MODE_RGBA, 4, 4, px, 16, 64);
+  EXPECT_FALSE(WebPWritePGM(tmp.get(), &rgba_buf));
+  EXPECT_FALSE(WebPWriteYUV(tmp.get(), &rgba_buf));
+  EXPECT_FALSE(WebPWriteAlphaPlane(tmp.get(), &rgba_buf));
+
+  WebPDecBuffer yuv_buf;
+  ASSERT_TRUE(WebPInitDecBuffer(&yuv_buf));
+  yuv_buf.colorspace = MODE_YUV;
+  yuv_buf.width = 4;
+  yuv_buf.height = 4;
+  yuv_buf.is_external_memory = 1;
+  yuv_buf.u.YUVA.y = px;
+  yuv_buf.u.YUVA.u = px + 16;
+  yuv_buf.u.YUVA.v = px + 20;
+  yuv_buf.u.YUVA.y_stride = 4;
+  yuv_buf.u.YUVA.u_stride = 2;
+  yuv_buf.u.YUVA.v_stride = 2;
+  yuv_buf.u.YUVA.y_size = 16;
+  yuv_buf.u.YUVA.u_size = 4;
+  yuv_buf.u.YUVA.v_size = 4;
+#if !defined(HAVE_WINCODEC_H)
+  EXPECT_FALSE(WebPWritePNG(tmp.get(), &yuv_buf));
+#endif
+  EXPECT_FALSE(WebPWritePPM(tmp.get(), &yuv_buf));
+  EXPECT_FALSE(WebPWritePAM(tmp.get(), &yuv_buf));
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &yuv_buf));
+  EXPECT_FALSE(WebPWriteTIFF(tmp.get(), &yuv_buf));
+  EXPECT_FALSE(WebPWrite16bAsPGM(tmp.get(), &yuv_buf));
+  EXPECT_FALSE(WebPWriteAlphaPlane(tmp.get(), &yuv_buf));
+
+  // 2-bpp modes must be rejected by 3/4-bpp writers (prevents 2x over-read).
+  WebPDecBuffer rgb4444 = MakeRGBBuffer(MODE_RGBA_4444, 4, 4, px, 8, 32);
+#if !defined(HAVE_WINCODEC_H)
+  EXPECT_FALSE(WebPWritePNG(tmp.get(), &rgb4444));
+#endif
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &rgb4444));
+  EXPECT_FALSE(WebPWriteTIFF(tmp.get(), &rgb4444));
+  EXPECT_FALSE(WebPWritePAM(tmp.get(), &rgb4444));
+  EXPECT_FALSE(WebPWritePPM(tmp.get(), &rgb4444));
+  EXPECT_TRUE(WebPWrite16bAsPGM(tmp.get(), &rgb4444));
+
+  // 3-bpp mode must be rejected by 4-bpp PAM writer, and 4-bpp by 3-bpp PPM.
+  WebPDecBuffer rgb3 = MakeRGBBuffer(MODE_RGB, 4, 4, px, 12, 48);
+  EXPECT_FALSE(WebPWritePAM(tmp.get(), &rgb3));
+  EXPECT_TRUE(WebPWritePPM(tmp.get(), &rgb3));
+  EXPECT_FALSE(WebPWritePPM(tmp.get(), &rgba_buf));
+  EXPECT_TRUE(WebPWritePAM(tmp.get(), &rgba_buf));
+}
+
+WEBP_NO_INVALID_ENUM_LOAD_CHECK int SaveImageWithInvalidFormat(
+    const WebPDecBuffer* buffer, int format, const char* out_file_name) {
+  return WebPSaveImage(buffer, static_cast<WebPOutputFileFormat>(format),
+                       out_file_name);
+}
+
+TEST(ImageDecApi, WritersRejectBadStridesSizesAndUnknownFormat) {
+  ScopedTempFile tmp("imagedec_api_writers_bad_strides.tmp");
+  ASSERT_NE(tmp.get(), nullptr);
+
+  uint8_t px[64] = {0};
+  // Undersized buffer, undersized stride, INT_MIN stride, negative dims.
+  WebPDecBuffer short_buf = MakeRGBBuffer(MODE_RGBA, 4, 4, px, 16, 63);
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &short_buf));
+  EXPECT_FALSE(WebPWriteTIFF(tmp.get(), &short_buf));
+  EXPECT_FALSE(WebPWritePAM(tmp.get(), &short_buf));
+
+  WebPDecBuffer small_stride = MakeRGBBuffer(MODE_RGBA, 4, 4, px, 8, 64);
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &small_stride));
+
+  WebPDecBuffer int_min_stride =
+      MakeRGBBuffer(MODE_RGBA, 4, 4, px, INT_MIN, 64);
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &int_min_stride));
+
+  WebPDecBuffer bad_dims = MakeRGBBuffer(MODE_RGBA, -4, 4, px, 16, 64);
+  EXPECT_FALSE(WebPWriteBMP(tmp.get(), &bad_dims));
+
+  // Negative (flipped) valid stride must succeed cleanly without UB.
+  WebPDecBuffer flipped = MakeRGBBuffer(MODE_RGBA, 4, 4, px + 48, -16, 64);
+  EXPECT_TRUE(WebPWritePAM(tmp.get(), &flipped));
+  EXPECT_TRUE(WebPWriteBMP(tmp.get(), &flipped));
+  EXPECT_TRUE(WebPWriteTIFF(tmp.get(), &flipped));
+
+  // Unknown WebPOutputFileFormat must fail before opening/creating any file.
+  WebPDecBuffer valid = MakeRGBBuffer(MODE_RGBA, 4, 4, px, 16, 64);
+  EXPECT_FALSE(SaveImageWithInvalidFormat(&valid, 999, "-"));
+  const std::string bad_out_path =
+      ::testing::TempDir() + "webp_invalid_format_should_not_exist.out";
+  std::remove(bad_out_path.c_str());
+  EXPECT_FALSE(SaveImageWithInvalidFormat(&valid, 999, bad_out_path.c_str()));
+  FILE* const stray = std::fopen(bad_out_path.c_str(), "rb");
+  EXPECT_EQ(stray, nullptr);
+  if (stray != nullptr) {
+    std::fclose(stray);
+    std::remove(bad_out_path.c_str());
+  }
+}
+
+TEST(ImageDecApi, ReadPNMHandlesHighBitHeaderBytesAndTruncation) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+
+  // Unrecognized PAM header containing bytes >= 0x80 previously passed
+  // negative values to isprint((int)out[i]).
+  const uint8_t bad_pam[] = {'P', '7', '\n', 0x80, 0xff, 0xfe, '\n'};
+  EXPECT_FALSE(ReadPNM(bad_pam, sizeof(bad_pam), &pic, /*keep_alpha=*/1,
+                       /*metadata=*/nullptr));
+
+  // Truncated P6 payload must fail cleanly.
+  const std::string trunc_ppm = "P6\n100 100\n255\nabc";
+  EXPECT_FALSE(ReadPNM(reinterpret_cast<const uint8_t*>(trunc_ppm.data()),
+                       trunc_ppm.size(), &pic, /*keep_alpha=*/1,
+                       /*metadata=*/nullptr));
+  WebPPictureFree(&pic);
 }
 
 }  // namespace

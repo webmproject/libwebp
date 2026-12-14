@@ -62,11 +62,12 @@ void GIFGetBackgroundColor(const ColorMapObject* const color_map,
 int GIFReadGraphicsExtension(const GifByteType* const buf, int* const duration,
                              GIFDisposeMethod* const dispose,
                              int* const transparent_index) {
-  const int flags = buf[1];
-  const int dispose_raw = (flags >> GIF_DISPOSE_SHIFT) & GIF_DISPOSE_MASK;
-  const int duration_raw = buf[2] | (buf[3] << 8);  // In 10 ms units.
-  if (buf[0] != 4) return 0;
-  *duration = duration_raw * 10;  // Duration is in 1 ms units.
+  int flags, dispose_raw, duration_raw;
+  if (buf == NULL || buf[0] != 4) return 0;
+  flags = buf[1];
+  dispose_raw = (flags >> GIF_DISPOSE_SHIFT) & GIF_DISPOSE_MASK;
+  duration_raw = buf[2] | (buf[3] << 8);  // In 10 ms units.
+  *duration = duration_raw * 10;          // Duration is in 1 ms units.
   switch (dispose_raw) {
     case 3:
       *dispose = GIF_DISPOSE_RESTORE_PREVIOUS;
@@ -145,17 +146,21 @@ int GIFReadFrame(GifFileType* const gif, int transparent_index,
     for (pass = 0; pass < 4; ++pass) {
       const size_t stride = (size_t)sub_image.argb_stride;
       int y = interlace_offsets[pass];
-      uint32_t* row = dst + y * stride;
-      const size_t jump = interlace_jumps[pass] * stride;
-      for (; y < rect.height; y += interlace_jumps[pass], row += jump) {
-        if (DGifGetLine(gif, tmp, rect.width) == GIF_ERROR) goto End;
-        if (!Remap(gif, tmp, rect.width, transparent_index, row)) goto End;
+      if (y < rect.height) {
+        uint32_t* row = dst + y * stride;
+        const size_t jump = interlace_jumps[pass] * stride;
+        for (; y < rect.height;
+             y += interlace_jumps[pass], row += (y < rect.height) ? jump : 0) {
+          if (DGifGetLine(gif, tmp, rect.width) == GIF_ERROR) goto End;
+          if (!Remap(gif, tmp, rect.width, transparent_index, row)) goto End;
+        }
       }
     }
   } else {  // Non-interlaced image.
     int y;
     uint32_t* ptr = dst;
-    for (y = 0; y < rect.height; ++y, ptr += sub_image.argb_stride) {
+    for (y = 0; y < rect.height;
+         ++y, ptr += (y < rect.height) ? sub_image.argb_stride : 0) {
       if (DGifGetLine(gif, tmp, rect.width) == GIF_ERROR) goto End;
       if (!Remap(gif, tmp, rect.width, transparent_index, ptr)) goto End;
     }
@@ -235,7 +240,7 @@ static void ClearRectangle(WebPPicture* const picture, int left, int top,
   int i, j;
   const size_t stride = picture->argb_stride;
   uint32_t* dst = picture->argb + top * stride + left;
-  for (j = 0; j < height; ++j, dst += stride) {
+  for (j = 0; j < height; ++j, dst += (j < height) ? stride : 0) {
     for (i = 0; i < width; ++i) dst[i] = GIF_TRANSPARENT_COLOR;
   }
 }
@@ -259,15 +264,14 @@ void GIFDisposeFrame(GIFDisposeMethod dispose, const GIFFrameRect* const rect,
   assert(rect != NULL);
   if (dispose == GIF_DISPOSE_BACKGROUND) {
     GIFClearPic(curr_canvas, rect);
-  } else if (dispose == GIF_DISPOSE_RESTORE_PREVIOUS) {
+  } else if (dispose == GIF_DISPOSE_RESTORE_PREVIOUS && prev_canvas != NULL) {
     const size_t src_stride = prev_canvas->argb_stride;
     const uint32_t* const src =
         prev_canvas->argb + rect->x_offset + rect->y_offset * src_stride;
     const size_t dst_stride = curr_canvas->argb_stride;
     uint32_t* const dst =
         curr_canvas->argb + rect->x_offset + rect->y_offset * dst_stride;
-    assert(prev_canvas != NULL);
-    WebPCopyPlane((uint8_t*)src, (int)(4 * src_stride), (uint8_t*)dst,
+    WebPCopyPlane((const uint8_t*)src, (int)(4 * src_stride), (uint8_t*)dst,
                   (int)(4 * dst_stride), 4 * rect->width, rect->height);
   }
 }

@@ -87,12 +87,14 @@ static toff_t MySize(thandle_t opaque) {
 
 static toff_t MySeek(thandle_t opaque, toff_t offset, int whence) {
   MyData* const my_data = (MyData*)opaque;
-  offset += (whence == SEEK_CUR)   ? my_data->pos
-            : (whence == SEEK_SET) ? 0
-                                   : my_data->size;
-  if (offset > my_data->size) return (toff_t)-1;
-  my_data->pos = offset;
-  return offset;
+  const toff_t base = (whence == SEEK_CUR)   ? my_data->pos
+                      : (whence == SEEK_SET) ? 0
+                                             : my_data->size;
+  if (offset > my_data->size || base > my_data->size - offset) {
+    return (toff_t)-1;
+  }
+  my_data->pos = base + offset;
+  return my_data->pos;
 }
 
 static int MyMapFile(thandle_t opaque, void** base, toff_t* size) {
@@ -109,14 +111,24 @@ static void MyUnmapFile(thandle_t opaque, void* base, toff_t size) {
 
 static tsize_t MyRead(thandle_t opaque, void* dst, tsize_t size) {
   MyData* const my_data = (MyData*)opaque;
-  if (my_data->pos + size > my_data->size) {
-    size = (tsize_t)(my_data->size - my_data->pos);
+  toff_t avail;
+  if (size < 0) return -1;
+  avail = my_data->size - my_data->pos;
+  if ((toff_t)size > avail) {
+    size = (tsize_t)avail;
   }
   if (size > 0) {
-    memcpy(dst, my_data->data + my_data->pos, size);
+    memcpy(dst, my_data->data + my_data->pos, (size_t)size);
     my_data->pos += size;
   }
   return size;
+}
+
+static tsize_t MyWrite(thandle_t opaque, void* buf, tsize_t size) {
+  (void)opaque;
+  (void)buf;
+  (void)size;
+  return -1;
 }
 
 // Unmultiply Argb data. Taken from dsp/alpha_processing
@@ -180,8 +192,8 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
     prev_warning_handler = TIFFSetWarningHandler(NULL);
   }
 
-  tif = TIFFClientOpen("Memory", "r", &my_data, MyRead, MyRead, MySeek, MyClose,
-                       MySize, MyMapFile, MyUnmapFile);
+  tif = TIFFClientOpen("Memory", "r", &my_data, MyRead, MyWrite, MySeek,
+                       MyClose, MySize, MyMapFile, MyUnmapFile);
   if (tif == NULL) {
     if (pic != NULL) fprintf(stderr, "Error! Cannot parse TIFF file\n");
     if (pic == NULL) {
@@ -269,7 +281,7 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
       pic->height = image_height;
       // TIFF data is ABGR
 #ifdef WORDS_BIGENDIAN
-      TIFFSwabArrayOfLong(raster, image_width * image_height);
+      TIFFSwabArrayOfLong(raster, (tsize_t)image_width * image_height);
 #endif
       // if we have an alpha channel, we must un-multiply from rgbA to RGBA
       if (extra_samples == 1 && extra_samples_ptr != NULL &&

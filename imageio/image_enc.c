@@ -36,10 +36,81 @@
 #include <windows.h>
 #endif
 
+#include <limits.h>
+
 #include "../examples/unicode.h"
 #include "./imageio_util.h"
 #include "webp/decode.h"
 #include "webp/types.h"
+
+static int GetRGBBytesPerPixel(WEBP_CSP_MODE mode) {
+  switch (mode) {
+    case MODE_RGB:
+    case MODE_BGR:
+      return 3;
+    case MODE_RGBA:
+    case MODE_BGRA:
+    case MODE_ARGB:
+    case MODE_rgbA:
+    case MODE_bgrA:
+    case MODE_Argb:
+      return 4;
+    case MODE_RGBA_4444:
+    case MODE_RGB_565:
+    case MODE_rgbA_4444:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+static int CheckRGBBuffer(const WebPDecBuffer* const buffer, int expected_bpp) {
+  int bpp;
+  if (buffer == NULL || buffer->width <= 0 || buffer->height <= 0) return 0;
+  bpp = GetRGBBytesPerPixel(buffer->colorspace);
+  if (expected_bpp > 0) {
+    if (bpp != expected_bpp) return 0;
+  } else if (bpp != 3 && bpp != 4) {
+    return 0;
+  }
+  return ImgIoUtilCheckPlaneBounds(buffer->u.RGBA.rgba, buffer->u.RGBA.stride,
+                                   bpp, buffer->width, buffer->height,
+                                   buffer->u.RGBA.size);
+}
+
+static int CheckYUVABuffer(const WebPDecBuffer* const buffer, int alpha_only) {
+  int width, height, uv_width, uv_height;
+  const WebPYUVABuffer* yuv;
+  if (buffer == NULL || buffer->width <= 0 || buffer->height <= 0) return 0;
+  if (buffer->colorspace != MODE_YUV && buffer->colorspace != MODE_YUVA) {
+    return 0;
+  }
+  width = buffer->width;
+  height = buffer->height;
+  yuv = &buffer->u.YUVA;
+  if (alpha_only) {
+    if (buffer->colorspace != MODE_YUVA) return 0;
+    return ImgIoUtilCheckPlaneBounds(yuv->a, yuv->a_stride, 1, width, height,
+                                     yuv->a_size);
+  }
+  uv_width = (width >> 1) + (width & 1);
+  uv_height = (height >> 1) + (height & 1);
+  if (!ImgIoUtilCheckPlaneBounds(yuv->y, yuv->y_stride, 1, width, height,
+                                 yuv->y_size) ||
+      !ImgIoUtilCheckPlaneBounds(yuv->u, yuv->u_stride, 1, uv_width, uv_height,
+                                 yuv->u_size) ||
+      !ImgIoUtilCheckPlaneBounds(yuv->v, yuv->v_stride, 1, uv_width, uv_height,
+                                 yuv->v_size)) {
+    return 0;
+  }
+  if (WebPIsAlphaMode(buffer->colorspace) && yuv->a != NULL) {
+    if (!ImgIoUtilCheckPlaneBounds(yuv->a, yuv->a_stride, 1, width, height,
+                                   yuv->a_size)) {
+      return 0;
+    }
+  }
+  return 1;
+}
 
 //------------------------------------------------------------------------------
 // PNG
@@ -144,15 +215,15 @@ static HRESULT WriteUsingWIC(const char* out_file_name, int use_stdout,
 
 int WebPWritePNG(const char* out_file_name, int use_stdout,
                  const WebPDecBuffer* const buffer) {
-  const uint32_t width = buffer->width;
-  const uint32_t height = buffer->height;
-  uint8_t* const rgb = buffer->u.RGBA.rgba;
-  const int stride = buffer->u.RGBA.stride;
-  const int has_alpha = WebPIsAlphaMode(buffer->colorspace);
-
-  return SUCCEEDED(WriteUsingWIC(out_file_name, use_stdout,
-                                 MAKE_REFGUID(GUID_ContainerFormatPng), rgb,
-                                 stride, width, height, has_alpha));
+  if (!CheckRGBBuffer(buffer, 0) || buffer->u.RGBA.stride <= 0 ||
+      (uint64_t)buffer->height * buffer->u.RGBA.stride > 0xffffffffULL ||
+      (uint64_t)buffer->height * buffer->u.RGBA.stride > buffer->u.RGBA.size) {
+    return 0;
+  }
+  return SUCCEEDED(WriteUsingWIC(
+      out_file_name, use_stdout, MAKE_REFGUID(GUID_ContainerFormatPng),
+      buffer->u.RGBA.rgba, buffer->u.RGBA.stride, buffer->width, buffer->height,
+      WebPIsAlphaMode(buffer->colorspace)));
 }
 
 #elif defined(WEBP_HAVE_PNG)  // !HAVE_WINCODEC_H
@@ -165,7 +236,7 @@ int WebPWritePNG(FILE* out_file, const WebPDecBuffer* const buffer) {
   volatile png_structp png;
   volatile png_infop info;
 
-  if (out_file == NULL || buffer == NULL) return 0;
+  if (out_file == NULL || !CheckRGBBuffer(buffer, 0)) return 0;
 
   png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, PNGErrorFunction,
                                 NULL);
@@ -195,9 +266,8 @@ int WebPWritePNG(FILE* out_file, const WebPDecBuffer* const buffer) {
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                  PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
-    for (y = 0; y < height; ++y) {
+    for (y = 0; y < height; ++y, row += (y < height) ? stride : 0) {
       png_write_rows(png, &row, 1);
-      row += stride;
     }
   }
   png_write_end(png, info);
@@ -221,7 +291,7 @@ int WebPWritePNG(FILE* fout, const WebPDecBuffer* const buffer) {
 
 static int WritePPMPAM(FILE* fout, const WebPDecBuffer* const buffer,
                        int alpha) {
-  if (fout == NULL || buffer == NULL) {
+  if (fout == NULL || !CheckRGBBuffer(buffer, alpha ? 4 : 3)) {
     return 0;
   } else {
     const uint32_t width = buffer->width;
@@ -231,8 +301,6 @@ static int WritePPMPAM(FILE* fout, const WebPDecBuffer* const buffer,
     const size_t bytes_per_px = alpha ? 4 : 3;
     uint32_t y;
 
-    if (row == NULL) return 0;
-
     if (alpha) {
       fprintf(fout,
               "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\n"
@@ -241,11 +309,10 @@ static int WritePPMPAM(FILE* fout, const WebPDecBuffer* const buffer,
     } else {
       fprintf(fout, "P6\n%u %u\n255\n", width, height);
     }
-    for (y = 0; y < height; ++y) {
+    for (y = 0; y < height; ++y, row += (y < height) ? stride : 0) {
       if (fwrite(row, width, bytes_per_px, fout) != bytes_per_px) {
         return 0;
       }
-      row += stride;
     }
   }
   return 1;
@@ -270,21 +337,18 @@ int WebPWrite16bAsPGM(FILE* fout, const WebPDecBuffer* const buffer) {
   const uint32_t bytes_per_px = 2;
   uint32_t y;
 
-  if (fout == NULL || buffer == NULL) return 0;
+  if (fout == NULL || !CheckRGBBuffer(buffer, bytes_per_px)) return 0;
 
   width = buffer->width;
   height = buffer->height;
   rgba = buffer->u.RGBA.rgba;
   stride = buffer->u.RGBA.stride;
 
-  if (rgba == NULL) return 0;
-
   fprintf(fout, "P5\n%u %u\n255\n", width * bytes_per_px, height);
-  for (y = 0; y < height; ++y) {
+  for (y = 0; y < height; ++y, rgba += (y < height) ? stride : 0) {
     if (fwrite(rgba, width, bytes_per_px, fout) != bytes_per_px) {
       return 0;
     }
-    rgba += stride;
   }
   return 1;
 }
@@ -313,7 +377,7 @@ int WebPWriteBMP(FILE* fout, const WebPDecBuffer* const buffer) {
   uint32_t bytes_per_px, line_size, image_size, bmp_stride, total_size;
   uint8_t bmp_header[BMP_HEADER_SIZE + BMP_HEADER_ALPHA_EXTRA_SIZE] = {0};
 
-  if (fout == NULL || buffer == NULL) return 0;
+  if (fout == NULL || !CheckRGBBuffer(buffer, 0)) return 0;
 
   has_alpha = WebPIsAlphaMode(buffer->colorspace);
   header_size = BMP_HEADER_SIZE + (has_alpha ? BMP_HEADER_ALPHA_EXTRA_SIZE : 0);
@@ -324,10 +388,9 @@ int WebPWriteBMP(FILE* fout, const WebPDecBuffer* const buffer) {
   bytes_per_px = has_alpha ? 4 : 3;
   line_size = bytes_per_px * width;
   bmp_stride = (line_size + 3) & ~3;  // pad to 4
+  if (height > (0xffffffffULL - header_size) / bmp_stride) return 0;
   image_size = bmp_stride * height;
   total_size = image_size + header_size;
-
-  if (rgba == NULL) return 0;
 
   // bitmap file header
   PutLE16(bmp_header + 0, 0x4d42);        // signature 'BM'
@@ -429,8 +492,9 @@ int WebPWriteTIFF(FILE* fout, const WebPDecBuffer* const buffer) {
       72, 0, 0, 0, 1, 0, 0, 0  // 72 pixels/inch, for X/Y-resolution
   };
   uint32_t y;
+  uint64_t strip_byte_count;
 
-  if (fout == NULL || buffer == NULL) return 0;
+  if (fout == NULL || !CheckRGBBuffer(buffer, 0)) return 0;
 
   has_alpha = WebPIsAlphaMode(buffer->colorspace);
   width = buffer->width;
@@ -438,10 +502,12 @@ int WebPWriteTIFF(FILE* fout, const WebPDecBuffer* const buffer) {
   rgba = buffer->u.RGBA.rgba;
   stride = buffer->u.RGBA.stride;
 
-  if (rgba == NULL) return 0;
-
   // Update bytes_per_px, num_ifd_entries and assoc_alpha.
-  tiff_header[38] = tiff_header[102] = bytes_per_px = has_alpha ? 4 : 3;
+  bytes_per_px = has_alpha ? 4 : 3;
+  strip_byte_count = (uint64_t)width * bytes_per_px * height;
+  if (strip_byte_count > 0xffffffffULL) return 0;
+
+  tiff_header[38] = tiff_header[102] = bytes_per_px;
   tiff_header[8] = has_alpha ? NUM_IFD_ENTRIES : NUM_IFD_ENTRIES - 1;
   tiff_header[186] = WebPIsPremultipliedMode(buffer->colorspace) ? 1 : 2;
 
@@ -449,7 +515,7 @@ int WebPWriteTIFF(FILE* fout, const WebPDecBuffer* const buffer) {
   PutLE32(tiff_header + 10 + 8, width);
   PutLE32(tiff_header + 22 + 8, height);
   PutLE32(tiff_header + 106 + 8, height);
-  PutLE32(tiff_header + 118 + 8, width * bytes_per_px * height);
+  PutLE32(tiff_header + 118 + 8, (uint32_t)strip_byte_count);
   if (!has_alpha) PutLE32(tiff_header + 178, 0);  // IFD terminator
 
   // write header
@@ -457,11 +523,10 @@ int WebPWriteTIFF(FILE* fout, const WebPDecBuffer* const buffer) {
     return 0;
   }
   // write pixel values
-  for (y = 0; y < height; ++y) {
+  for (y = 0; y < height; ++y, rgba += (y < height) ? stride : 0) {
     if (fwrite(rgba, bytes_per_px, width, fout) != width) {
       return 0;
     }
-    rgba += stride;
   }
 
   return 1;
@@ -476,7 +541,7 @@ int WebPWriteTIFF(FILE* fout, const WebPDecBuffer* const buffer) {
 // Raw Alpha
 
 int WebPWriteAlphaPlane(FILE* fout, const WebPDecBuffer* const buffer) {
-  if (fout == NULL || buffer == NULL) {
+  if (fout == NULL || !CheckYUVABuffer(buffer, 1)) {
     return 0;
   } else {
     const uint32_t width = buffer->width;
@@ -485,12 +550,9 @@ int WebPWriteAlphaPlane(FILE* fout, const WebPDecBuffer* const buffer) {
     const int a_stride = buffer->u.YUVA.a_stride;
     uint32_t y;
 
-    if (a == NULL) return 0;
-
     fprintf(fout, "P5\n%u %u\n255\n", width, height);
-    for (y = 0; y < height; ++y) {
+    for (y = 0; y < height; ++y, a += (y < height) ? a_stride : 0) {
       if (fwrite(a, width, 1, fout) != 1) return 0;
-      a += a_stride;
     }
     return 1;
   }
@@ -500,7 +562,7 @@ int WebPWriteAlphaPlane(FILE* fout, const WebPDecBuffer* const buffer) {
 // PGM with IMC4 layout
 
 int WebPWritePGM(FILE* fout, const WebPDecBuffer* const buffer) {
-  if (fout == NULL || buffer == NULL) {
+  if (fout == NULL || !CheckYUVABuffer(buffer, 0)) {
     return 0;
   } else {
     const int width = buffer->width;
@@ -510,31 +572,34 @@ int WebPWritePGM(FILE* fout, const WebPDecBuffer* const buffer) {
     const uint8_t* src_u = yuv->u;
     const uint8_t* src_v = yuv->v;
     const uint8_t* src_a = WebPIsAlphaMode(buffer->colorspace) ? yuv->a : NULL;
-    const int uv_width = (width + 1) / 2;
-    const int uv_height = (height + 1) / 2;
+    const int uv_width = (width >> 1) + (width & 1);
+    const int uv_height = (height >> 1) + (height & 1);
     const int a_height = (src_a != NULL) ? height : 0;
     int ok = 1;
     int y;
 
-    if (src_y == NULL || src_u == NULL || src_v == NULL) return 0;
+    if (width > INT_MAX - 1 ||
+        (uint64_t)height + uv_height + a_height > INT_MAX) {
+      return 0;
+    }
 
     fprintf(fout, "P5\n%d %d\n255\n", (width + 1) & ~1,
             height + uv_height + a_height);
-    for (y = 0; ok && y < height; ++y) {
+    for (y = 0; ok && y < height;
+         ++y, src_y += (y < height) ? yuv->y_stride : 0) {
       ok &= (fwrite(src_y, width, 1, fout) == 1);
       if (width & 1) fputc(0, fout);  // padding byte
-      src_y += yuv->y_stride;
     }
-    for (y = 0; ok && y < uv_height; ++y) {
+    for (y = 0; ok && y < uv_height; ++y,
+        src_u += (y < uv_height) ? yuv->u_stride : 0,
+        src_v += (y < uv_height) ? yuv->v_stride : 0) {
       ok &= (fwrite(src_u, uv_width, 1, fout) == 1);
       ok &= (fwrite(src_v, uv_width, 1, fout) == 1);
-      src_u += yuv->u_stride;
-      src_v += yuv->v_stride;
     }
-    for (y = 0; ok && y < a_height; ++y) {
+    for (y = 0; ok && y < a_height;
+         ++y, src_a += (y < a_height) ? yuv->a_stride : 0) {
       ok &= (fwrite(src_a, width, 1, fout) == 1);
       if (width & 1) fputc(0, fout);  // padding byte
-      src_a += yuv->a_stride;
     }
     return ok;
   }
@@ -544,7 +609,7 @@ int WebPWritePGM(FILE* fout, const WebPDecBuffer* const buffer) {
 // Raw YUV(A) planes
 
 int WebPWriteYUV(FILE* fout, const WebPDecBuffer* const buffer) {
-  if (fout == NULL || buffer == NULL) {
+  if (fout == NULL || !CheckYUVABuffer(buffer, 0)) {
     return 0;
   } else {
     const int width = buffer->width;
@@ -554,29 +619,27 @@ int WebPWriteYUV(FILE* fout, const WebPDecBuffer* const buffer) {
     const uint8_t* src_u = yuv->u;
     const uint8_t* src_v = yuv->v;
     const uint8_t* src_a = WebPIsAlphaMode(buffer->colorspace) ? yuv->a : NULL;
-    const int uv_width = (width + 1) / 2;
-    const int uv_height = (height + 1) / 2;
+    const int uv_width = (width >> 1) + (width & 1);
+    const int uv_height = (height >> 1) + (height & 1);
     const int a_height = (src_a != NULL) ? height : 0;
     int ok = 1;
     int y;
 
-    if (src_y == NULL || src_u == NULL || src_v == NULL) return 0;
-
-    for (y = 0; ok && y < height; ++y) {
+    for (y = 0; ok && y < height;
+         ++y, src_y += (y < height) ? yuv->y_stride : 0) {
       ok &= (fwrite(src_y, width, 1, fout) == 1);
-      src_y += yuv->y_stride;
     }
-    for (y = 0; ok && y < uv_height; ++y) {
+    for (y = 0; ok && y < uv_height;
+         ++y, src_u += (y < uv_height) ? yuv->u_stride : 0) {
       ok &= (fwrite(src_u, uv_width, 1, fout) == 1);
-      src_u += yuv->u_stride;
     }
-    for (y = 0; ok && y < uv_height; ++y) {
+    for (y = 0; ok && y < uv_height;
+         ++y, src_v += (y < uv_height) ? yuv->v_stride : 0) {
       ok &= (fwrite(src_v, uv_width, 1, fout) == 1);
-      src_v += yuv->v_stride;
     }
-    for (y = 0; ok && y < a_height; ++y) {
+    for (y = 0; ok && y < a_height;
+         ++y, src_a += (y < a_height) ? yuv->a_stride : 0) {
       ok &= (fwrite(src_a, width, 1, fout) == 1);
-      src_a += yuv->a_stride;
     }
     return ok;
   }
@@ -585,16 +648,48 @@ int WebPWriteYUV(FILE* fout, const WebPDecBuffer* const buffer) {
 //------------------------------------------------------------------------------
 // Generic top-level call
 
+static int IsValidOutputFormat(WebPOutputFileFormat format) {
+  switch ((int)format) {
+    case PNG:
+    case PAM:
+    case PPM:
+    case PGM:
+    case BMP:
+    case TIFF:
+    case RAW_YUV:
+    case ALPHA_PLANE_ONLY:
+    case RGB:
+    case RGBA:
+    case BGR:
+    case BGRA:
+    case ARGB:
+    case RGBA_4444:
+    case RGB_565:
+    case rgbA:
+    case bgrA:
+    case Argb:
+    case rgbA_4444:
+    case YUV:
+    case YUVA:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 int WebPSaveImage(const WebPDecBuffer* const buffer,
                   WebPOutputFileFormat format,
                   const char* const out_file_name) {
   FILE* fout = NULL;
   int needs_open_file = 1;
-  const int use_stdout =
-      (out_file_name != NULL) && !WSTRCMP(out_file_name, "-");
+  int use_stdout;
   int ok = 1;
 
-  if (buffer == NULL || out_file_name == NULL) return 0;
+  if (buffer == NULL || out_file_name == NULL || !IsValidOutputFormat(format)) {
+    return 0;
+  }
+
+  use_stdout = !WSTRCMP(out_file_name, "-");
 
 #ifdef HAVE_WINCODEC_H
   needs_open_file =
@@ -635,8 +730,10 @@ int WebPSaveImage(const WebPDecBuffer* const buffer,
     ok &= WebPWritePGM(fout, buffer);
   } else if (format == ALPHA_PLANE_ONLY) {
     ok &= WebPWriteAlphaPlane(fout, buffer);
+  } else {
+    ok = 0;
   }
-  if (fout != NULL && fout != stdout) {
+  if (fout != NULL && !use_stdout) {
     fclose(fout);
   }
   return ok;

@@ -16,12 +16,31 @@
 #include <fcntl.h>  // for _O_BINARY
 #include <io.h>     // for _setmode()
 #endif
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../examples/unicode.h"
 #include "webp/types.h"
+
+#ifdef SIZE_MAX
+#define IMGIO_SIZE_MAX SIZE_MAX
+#else
+#define IMGIO_SIZE_MAX (~(size_t)0)
+#endif
+
+#ifdef PTRDIFF_MAX
+#define IMGIO_PTRDIFF_MAX PTRDIFF_MAX
+#else
+#define IMGIO_PTRDIFF_MAX ((ptrdiff_t)(IMGIO_SIZE_MAX >> 1))
+#endif
+
+#ifdef UINTPTR_MAX
+#define IMGIO_UINTPTR_MAX UINTPTR_MAX
+#else
+#define IMGIO_UINTPTR_MAX ((uintptr_t)-1)
+#endif
 
 // -----------------------------------------------------------------------------
 // File I/O
@@ -150,24 +169,70 @@ int ImgIoUtilWriteFile(const char* const file_name, const uint8_t* data,
 
 void ImgIoUtilCopyPlane(const uint8_t* src, int src_stride, uint8_t* dst,
                         int dst_stride, int width, int height) {
-  while (height-- > 0) {
+  int y;
+  if (src == NULL || dst == NULL || width <= 0 || height <= 0) return;
+  for (y = 0; y < height; ++y, src += (y < height) ? src_stride : 0,
+      dst += (y < height) ? dst_stride : 0) {
     memcpy(dst, src, width * sizeof(*dst));
-    src += src_stride;
-    dst += dst_stride;
   }
 }
 
 // -----------------------------------------------------------------------------
 
 int ImgIoUtilCheckSizeArgumentsOverflow(uint64_t stride, size_t height) {
-  const uint64_t total_size = stride * height;
-  int ok = (total_size == (size_t)total_size);
-  // check that 'stride' is representable as int:
-  ok = ok && ((uint64_t)(int)stride == stride);
+  // Check that 'stride' is representable as a non-negative int:
+  if (stride > INT_MAX) return 0;
+  if (stride > 0 && height > IMGIO_SIZE_MAX / stride) return 0;
 #if defined(WEBP_MAX_IMAGE_SIZE)
-  ok = ok && (total_size <= (uint64_t)WEBP_MAX_IMAGE_SIZE);
+  if (stride * height > WEBP_MAX_IMAGE_SIZE) return 0;
 #endif
-  return ok;
+  return 1;
+}
+
+// Standalone plane bounds helper for imageio, which only links public
+// WEBP_EXTERN symbols and cannot reach internal libwebp helpers in shared or
+// Android builds.
+int ImgIoUtilCheckPlaneBounds(const void* ptr, int byte_stride, int step,
+                              int width, int height, size_t buf_size) {
+  uint64_t min_stride, abs_stride, row_span, width_bytes, total_bytes, addr,
+      addr_max;
+
+  if (ptr == NULL || width <= 0 || height <= 0 || step <= 0 ||
+      byte_stride == INT_MIN) {
+    return 0;
+  }
+
+  min_stride = (uint64_t)step * (uint64_t)width;
+  abs_stride =
+      (byte_stride < 0) ? (uint64_t)-byte_stride : (uint64_t)byte_stride;
+  if (abs_stride < min_stride) return 0;
+
+  row_span = (uint64_t)(height - 1) * abs_stride;
+  width_bytes = min_stride;
+  if (row_span > (uint64_t)IMGIO_PTRDIFF_MAX - width_bytes) {
+    return 0;
+  }
+
+  total_bytes = row_span + width_bytes;
+  if (total_bytes > buf_size) return 0;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // Mask off AArch64 Top-Byte Ignore (TBI) pointer tags (e.g. HWASan / MTE) so
+  // wraparound checks operate on the 56-bit untagged virtual address space.
+  addr_max = ((uint64_t)1 << 56) - 1;
+  addr = (uint64_t)(uintptr_t)ptr & addr_max;
+#else
+  addr_max = (uint64_t)IMGIO_UINTPTR_MAX;
+  addr = (uint64_t)(uintptr_t)ptr;
+#endif
+  if (addr == 0) return 0;
+  if (byte_stride >= 0) {
+    if (total_bytes > addr_max || addr > addr_max - total_bytes) return 0;
+  } else {
+    if (row_span > 0 && addr <= row_span) return 0;
+    if (width_bytes > addr_max || addr > addr_max - width_bytes) return 0;
+  }
+  return 1;
 }
 
 // -----------------------------------------------------------------------------

@@ -58,6 +58,12 @@ void ImgIoUtilCopyPlane(const uint8_t* src, int src_stride, uint8_t* dst,
 // Returns 0 in case of overflow, memory over-allocation or excessive dimension.
 int ImgIoUtilCheckSizeArgumentsOverflow(uint64_t stride, size_t height);
 
+// Returns 1 if 'ptr' is non-NULL and its byte stride, buffer size, and memory
+// address bounds are valid for a plane of width x height pixels with 'step'
+// bytes per pixel, 0 otherwise.
+int ImgIoUtilCheckPlaneBounds(const void* ptr, int byte_stride, int step,
+                              int width, int height, size_t buf_size);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
