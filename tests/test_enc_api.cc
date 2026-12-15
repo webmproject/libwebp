@@ -270,7 +270,7 @@ TEST(WebPEnc, TestPictureAPI) {
   EXPECT_TRUE(WebPValidateConfig(&config));
 
   EXPECT_TRUE(WebPEncode(&config, &picture));
-  EXPECT_TRUE((dummy.count == 8) || (dummy.count == 9))
+  EXPECT_EQ(dummy.count, 10)
       << "Wrong number of calls to writer: " << dummy.count;
   EXPECT_EQ(stats.coded_size, dummy.coded_size);
 
