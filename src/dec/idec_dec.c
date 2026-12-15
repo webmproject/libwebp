@@ -67,6 +67,22 @@ typedef struct {
   const uint8_t* part0_buf;  // buffer to store partition #0
 } MemBuffer;
 
+// Positions in MemBuffer.buf of the data the VP8 decoder points to, saved
+// before returning to the caller. When the data moves to another buffer, the
+// pointers are rebuilt from these positions: the previous buffer may not exist
+// anymore (see WebPIUpdate()), and a pointer cannot be moved from one buffer to
+// another.
+typedef struct {
+  int has_part[MAX_NUM_PARTITIONS];
+  size_t part_start[MAX_NUM_PARTITIONS];
+  size_t part_end[MAX_NUM_PARTITIONS];
+  int has_br;  // partition #0 in MAP mode
+  size_t br_start;
+  size_t br_end;
+  int has_alpha;
+  size_t alpha_start;
+} InputPositions;
+
 struct WebPIDecoder {
   DecState state;        // current decoding state
   WebPDecParams params;  // Params to store output info
@@ -84,6 +100,8 @@ struct WebPIDecoder {
                             // (0 if chunk_size == CHUNK_SIZE_UNKNOWN).
 
   int last_mb_y;  // last row reached for intra-mode decoding
+
+  InputPositions positions;  // see SaveInputPositions()
 };
 
 // MB context to restore in case VP8DecodeMB() fails
@@ -118,13 +136,58 @@ static int NeedCompressedAlpha(const WebPIDecoder* const idec) {
   } else {
     const VP8Decoder* const dec = (VP8Decoder*)idec->dec;
     assert(dec != NULL);  // Must be true as idec->state != STATE_WEBP_HEADER.
-    return (dec->alpha_data != NULL) && !dec->is_alpha_decoded;
+    // Check 'is_alpha_decoded' first: once the alpha plane is decoded,
+    // 'alpha_data' is not updated when the input moves to another buffer.
+    return !dec->is_alpha_decoded && (dec->alpha_data != NULL);
   }
 }
 
-static void DoRemap(WebPIDecoder* const idec, ptrdiff_t offset) {
+static void SaveInputPositions(WebPIDecoder* const idec) {
+  InputPositions* const pos = &idec->positions;
+  const MemBuffer* const mem = &idec->mem;
+  WEBP_UNSAFE_MEMSET(pos, 0, sizeof(*pos));
+  if (idec->dec != NULL && !idec->is_lossless && mem->buf != NULL) {
+    const VP8Decoder* const dec = (const VP8Decoder*)idec->dec;
+    uint32_t p;
+    for (p = 0; p <= dec->num_parts_minus_one; ++p) {
+      const VP8BitReader* const br = &dec->parts[p];
+      if (br->buf != NULL) {
+        pos->has_part[p] = 1;
+        pos->part_start[p] = (size_t)(br->buf - mem->buf);
+        pos->part_end[p] = (size_t)(br->buf_end - mem->buf);
+      }
+    }
+    // In APPEND mode, partition #0 is copied into a fixed memory.
+    if (mem->mode == MEM_MODE_MAP && dec->br.buf != NULL) {
+      pos->has_br = 1;
+      pos->br_start = (size_t)(dec->br.buf - mem->buf);
+      pos->br_end = (size_t)(dec->br.buf_end - mem->buf);
+    }
+    if (NeedCompressedAlpha(idec)) {
+      pos->has_alpha = 1;
+      pos->alpha_start = (size_t)(dec->alpha_data - mem->buf);
+    }
+  }
+}
+
+// Sets the read buffer of 'br' to buf[start, end).
+static void RebaseBitReader(VP8BitReader* const br,
+                            const uint8_t* WEBP_BIDI_INDEXABLE const buf,
+                            size_t start, size_t end) {
+  assert(start <= end);
+  VP8BitReaderSetBuffer(br, buf + start, end - start);
+}
+
+// Points the decoders to the current input buffer. If 'rebind' is true, the
+// pointers saved by SaveInputPositions() are rebuilt in the current buffer,
+// which holds the same data without the first 'shift' bytes. The previous
+// buffer is not accessed.
+static void DoRemap(WebPIDecoder* const idec, int rebind, size_t shift) {
   MemBuffer* const mem = &idec->mem;
   const uint8_t* const new_base = mem->buf + mem->start;
+  const InputPositions* const pos = &idec->positions;
+  const uint8_t* WEBP_BIDI_INDEXABLE const bounded_buf =
+      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, mem->buf, mem->buf_size);
   // note: for VP8, setting up idec->io is only really needed at the beginning
   // of the decoding, till partition #0 is complete.
   idec->io.data = new_base;
@@ -134,15 +197,20 @@ static void DoRemap(WebPIDecoder* const idec, ptrdiff_t offset) {
     if (!idec->is_lossless) {
       VP8Decoder* const dec = (VP8Decoder*)idec->dec;
       const uint32_t last_part = dec->num_parts_minus_one;
-      if (offset != 0) {
+      if (rebind) {
         uint32_t p;
         for (p = 0; p <= last_part; ++p) {
-          VP8RemapBitReader(dec->parts + p, offset);
+          if (pos->has_part[p]) {
+            RebaseBitReader(&dec->parts[p], bounded_buf,
+                            pos->part_start[p] - shift,
+                            pos->part_end[p] - shift);
+          }
         }
-        // Remap partition #0 data pointer to new offset, but only in MAP
+        // Remap partition #0 data pointer to the new buffer, but only in MAP
         // mode (in APPEND mode, partition #0 is copied into a fixed memory).
-        if (mem->mode == MEM_MODE_MAP) {
-          VP8RemapBitReader(&dec->br, offset);
+        if (pos->has_br) {
+          RebaseBitReader(&dec->br, bounded_buf, pos->br_start - shift,
+                          pos->br_end - shift);
         }
       }
       {
@@ -160,10 +228,13 @@ static void DoRemap(WebPIDecoder* const idec, ptrdiff_t offset) {
                                 part_size);
         }
       }
-      if (NeedCompressedAlpha(idec)) {
+      // Use the saved state: 'alpha_data' may point to the previous buffer.
+      if (pos->has_alpha) {
         ALPHDecoder* const alph_dec = dec->alph_dec;
-        dec->alpha_data += offset;
-        WEBP_SELF_ASSIGN(dec->alpha_data_size);
+        if (rebind) {
+          dec->alpha_data = bounded_buf + (pos->alpha_start - shift);
+          WEBP_SELF_ASSIGN(dec->alpha_data_size);
+        }
         if (alph_dec != NULL && alph_dec->vp8l_dec != NULL) {
           if (alph_dec->method == ALPHA_LOSSLESS_COMPRESSION) {
             VP8LDecoder* const alph_vp8l_dec = alph_dec->vp8l_dec;
@@ -203,6 +274,8 @@ WEBP_NODISCARD static int AppendToMemBuffer(WebPIDecoder* const idec,
       (mem->buf == NULL) ? NULL : mem->buf + mem->start;
   const uint8_t* const old_base =
       need_compressed_alpha ? dec->alpha_data : old_start;
+  int rebind = 0;
+  size_t shift = 0;  // bytes at the front of the old buffer not copied
   assert(mem->buf != NULL || mem->start == 0);
   assert(mem->mode == MEM_MODE_APPEND);
   if (data_size > MAX_CHUNK_PAYLOAD) {
@@ -219,19 +292,24 @@ WEBP_NODISCARD static int AppendToMemBuffer(WebPIDecoder* const idec,
   }
 
   if (mem->end + data_size > mem->buf_size) {  // Need some free memory
-    const size_t new_mem_start = old_start - old_base;
+    const size_t new_mem_start =
+        need_compressed_alpha ? (size_t)(old_start - old_base) : 0;
     const size_t current_size = MemDataSize(mem) + new_mem_start;
     const uint64_t new_size = (uint64_t)current_size + data_size;
     const uint64_t extra_size = (new_size + CHUNK_SIZE - 1) & ~(CHUNK_SIZE - 1);
     uint8_t* const new_buf =
         (uint8_t*)WebPSafeMalloc(extra_size, sizeof(*new_buf));
     if (new_buf == NULL) return 0;
-    if (old_base != NULL) WEBP_UNSAFE_MEMCPY(new_buf, old_base, current_size);
+    if (old_base != NULL) {
+      shift = (size_t)(old_base - mem->buf);
+      WEBP_UNSAFE_MEMCPY(new_buf, old_base, current_size);
+    }
     WebPSafeFree(mem->buf);
     mem->buf = new_buf;
     mem->buf_size = (size_t)extra_size;
     mem->start = new_mem_start;
     mem->end = current_size;
+    rebind = 1;
   }
 
   assert(mem->buf != NULL);
@@ -241,7 +319,7 @@ WEBP_NODISCARD static int AppendToMemBuffer(WebPIDecoder* const idec,
   }
   assert(mem->end <= mem->buf_size);
 
-  DoRemap(idec, mem->buf + mem->start - old_start);
+  DoRemap(idec, rebind, shift);
   return 1;
 }
 
@@ -249,10 +327,8 @@ WEBP_NODISCARD static int RemapMemBuffer(WebPIDecoder* const idec,
                                          const uint8_t* const data,
                                          size_t data_size) {
   MemBuffer* const mem = &idec->mem;
-  const uint8_t* const old_buf = mem->buf;
-  const uint8_t* const old_start =
-      (old_buf == NULL) ? NULL : old_buf + mem->start;
-  assert(old_buf != NULL || mem->start == 0);
+  // Do not use the previous 'mem->buf': the caller may have freed it.
+  assert(mem->start <= mem->buf_size);
   assert(mem->mode == MEM_MODE_MAP);
 
   if (data_size < mem->buf_size) return 0;  // can't remap to a shorter buffer!
@@ -271,7 +347,8 @@ WEBP_NODISCARD static int RemapMemBuffer(WebPIDecoder* const idec,
   }
   mem->buf_size = data_size;
 
-  DoRemap(idec, mem->buf + mem->start - old_start);
+  // 'data' holds the same bytes at the same positions as the previous buffer.
+  DoRemap(idec, /*rebind=*/1, /*shift=*/0);
   return 1;
 }
 
@@ -902,7 +979,11 @@ VP8StatusCode WebPIAppend(WebPIDecoder* idec,
   if (!AppendToMemBuffer(idec, data, data_size)) {
     return VP8_STATUS_OUT_OF_MEMORY;
   }
-  return IDecode(idec);
+  status = IDecode(idec);
+  if (status == VP8_STATUS_SUSPENDED) {
+    SaveInputPositions(idec);
+  }
+  return status;
 }
 
 VP8StatusCode WebPIUpdate(WebPIDecoder* idec,
@@ -924,7 +1005,11 @@ VP8StatusCode WebPIUpdate(WebPIDecoder* idec,
   if (!RemapMemBuffer(idec, data, data_size)) {
     return VP8_STATUS_INVALID_PARAM;
   }
-  return IDecode(idec);
+  status = IDecode(idec);
+  if (status == VP8_STATUS_SUSPENDED) {
+    SaveInputPositions(idec);
+  }
+  return status;
 }
 
 //------------------------------------------------------------------------------

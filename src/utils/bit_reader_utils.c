@@ -63,14 +63,6 @@ int VP8InitBitReader(VP8BitReader* const br,
   return (br->value >> br->bits) <= br->range;
 }
 
-void VP8RemapBitReader(VP8BitReader* const br, ptrdiff_t offset) {
-  if (br->buf != NULL) {
-    br->buf += offset;
-    br->buf_end += offset;
-    br->buf_max += offset;
-  }
-}
-
 const uint8_t kVP8Log2Range[128] = {
     7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3,
     3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
