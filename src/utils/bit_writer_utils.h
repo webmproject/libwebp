@@ -113,6 +113,14 @@ static WEBP_INLINE size_t VP8LBitWriterNumBytes(const VP8LBitWriter* const bw) {
   return (bw->cur - bw->buf) + ((bw->used + 7) >> 3);
 }
 
+// Saved cursor state of a VP8LBitWriter, independent of buffer reallocations.
+typedef struct {
+  vp8l_atype_t bits;
+  int used;
+  size_t cur_offset;
+  int error;
+} VP8LBitWriterState;
+
 // Returns false in case of memory allocation error.
 WEBP_NODISCARD int VP8LBitWriterInit(VP8LBitWriter* const bw,
                                      size_t expected_size);
@@ -123,8 +131,11 @@ WEBP_NODISCARD int VP8LBitWriterClone(const VP8LBitWriter* const src,
 uint8_t* VP8LBitWriterFinish(VP8LBitWriter* const bw);
 // Release any pending memory and zeroes the object.
 void VP8LBitWriterWipeOut(VP8LBitWriter* const bw);
-// Resets the cursor of the BitWriter bw to when it was like in bw_init.
-void VP8LBitWriterReset(const VP8LBitWriter* const bw_init,
+// Saves the current cursor state of 'bw' for later restoration with
+// VP8LBitWriterReset().
+VP8LBitWriterState VP8LBitWriterSaveState(const VP8LBitWriter* const bw);
+// Resets the cursor of the BitWriter bw to a previously saved state.
+void VP8LBitWriterReset(const VP8LBitWriterState* const bw_init,
                         VP8LBitWriter* const bw);
 // Swaps the memory held by two BitWriters.
 void VP8LBitWriterSwap(VP8LBitWriter* const src, VP8LBitWriter* const dst);

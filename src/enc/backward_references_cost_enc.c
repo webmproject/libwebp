@@ -164,6 +164,7 @@ struct CostInterval {
   int start;
   int end;
   int index;
+  int is_in_free_list;
   CostInterval* previous;
   CostInterval* next;
 };
@@ -204,25 +205,19 @@ static void CostIntervalAddToFreeList(CostManager* const manager,
   manager->free_intervals = interval;
 }
 
-static int CostIntervalIsInFreeList(const CostManager* const manager,
-                                    const CostInterval* const interval) {
-  return (interval >= &manager->intervals[0] &&
-          interval <= &manager->intervals[COST_MANAGER_MAX_FREE_LIST - 1]);
-}
-
 static void CostManagerInitFreeList(CostManager* const manager) {
   int i;
   manager->free_intervals = NULL;
   for (i = 0; i < COST_MANAGER_MAX_FREE_LIST; ++i) {
+    manager->intervals[i].is_in_free_list = 1;
     CostIntervalAddToFreeList(manager, &manager->intervals[i]);
   }
 }
 
-static void DeleteIntervalList(CostManager* const manager,
-                               const CostInterval* interval) {
+static void DeleteIntervalList(const CostInterval* interval) {
   while (interval != NULL) {
     const CostInterval* const next = interval->next;
-    if (!CostIntervalIsInFreeList(manager, interval)) {
+    if (!interval->is_in_free_list) {
       WebPSafeFree((void*)interval);
     }  // else: do nothing
     interval = next;
@@ -236,9 +231,9 @@ static void CostManagerClear(CostManager* const manager) {
   WebPSafeFree(manager->cache_intervals);
 
   // Clear the interval lists.
-  DeleteIntervalList(manager, manager->head);
+  DeleteIntervalList(manager->head);
   manager->head = NULL;
-  DeleteIntervalList(manager, manager->recycled_intervals);
+  DeleteIntervalList(manager->recycled_intervals);
   manager->recycled_intervals = NULL;
 
   // Reset pointers, 'count' and 'cache_intervals_size'.
@@ -363,7 +358,7 @@ static WEBP_INLINE void PopInterval(CostManager* const manager,
   if (interval == NULL) return;
 
   ConnectIntervals(manager, interval->previous, interval->next);
-  if (CostIntervalIsInFreeList(manager, interval)) {
+  if (interval->is_in_free_list) {
     CostIntervalAddToFreeList(manager, interval);
   } else {  // recycle regularly malloc'd intervals too
     interval->next = manager->recycled_intervals;
@@ -447,6 +442,7 @@ static WEBP_INLINE void InsertInterval(CostManager* const manager,
       UpdateCostPerInterval(manager, start, end, position, cost);
       return;
     }
+    interval_new->is_in_free_list = 0;
   }
 
   interval_new->cost = cost;
@@ -696,9 +692,9 @@ static void TraceBackwards(uint16_t* const dist_array, int dist_array_size,
                            uint16_t** const chosen_path,
                            int* const chosen_path_size) {
   uint16_t* path = dist_array + dist_array_size;
-  uint16_t* cur = dist_array + dist_array_size - 1;
-  while (cur >= dist_array) {
-    const int k = *cur;
+  int cur = dist_array_size - 1;
+  while (cur >= 0) {
+    const int k = dist_array[cur];
     --path;
     *path = k;
     cur -= k;

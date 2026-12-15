@@ -935,7 +935,8 @@ WEBP_NODISCARD static int EncodeImageInternal(
   uint32_t* histogram_argb = NULL;
   int sub_configs_idx;
   int cache_bits_init, write_histogram_image;
-  VP8LBitWriter bw_init = *bw, bw_best;
+  const VP8LBitWriterState bw_init = VP8LBitWriterSaveState(bw);
+  VP8LBitWriter bw_best;
   int hdr_size_tmp;
   VP8LHashChain hash_chain_histogram;  // histogram image hash chain
   size_t bw_size_best = ~(size_t)0;
@@ -1609,7 +1610,8 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
   int data_size = 0;
   int idx;
   size_t best_size = ~(size_t)0;
-  VP8LBitWriter bw_init = *bw, bw_best;
+  const VP8LBitWriterState bw_init = VP8LBitWriterSaveState(bw);
+  VP8LBitWriter bw_best;
   uint32_t tested_palettes[kPaletteSortingNum][MAX_PALETTE_SIZE];
   int num_tested_palettes = 0;
   (void)data2;

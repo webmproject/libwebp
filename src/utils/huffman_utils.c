@@ -234,9 +234,9 @@ static int BuildHuffmanTable(HuffmanCode* const WEBP_BIDI_INDEXABLE root_table,
 #define SORTED_SIZE_CUTOFF 512
 int VP8LHuffmanTablesEnsureCapacity(int size,
                                     HuffmanTables* const huffman_tables) {
-  if (huffman_tables->curr_segment->curr_table + size >
-      huffman_tables->curr_segment->start +
-          huffman_tables->curr_segment->size) {
+  const HuffmanTablesSegment* const curr_segment = huffman_tables->curr_segment;
+  if (curr_segment->size - (curr_segment->curr_table - curr_segment->start) <
+      size) {
     // If 'huffman_tables' does not have enough memory, allocate a new segment.
     // The available part of huffman_tables->curr_segment is left unused because
     // we need a contiguous buffer.

@@ -639,9 +639,9 @@ static void ConvertBGRAToBGR_SSE2(const uint32_t* WEBP_RESTRICT src,
                                   int num_pixels, uint8_t* WEBP_RESTRICT dst) {
   const __m128i mask_l = _mm_set_epi32(0, 0x00ffffff, 0, 0x00ffffff);
   const __m128i mask_h = _mm_set_epi32(0x00ffffff, 0, 0x00ffffff, 0);
-  const uint8_t* const end = dst + num_pixels * 3;
-  // the last storel_epi64 below writes 8 bytes starting at offset 18
-  while (dst + 26 <= end) {
+  // The last storel_epi64 below writes 8 bytes starting at offset 18 (26 bytes
+  // total), requiring at least 9 BGR pixels (27 bytes) remaining.
+  while (num_pixels >= 9) {
     const __m128i bgra0 =
         _mm_loadu_si128((const __m128i*)(src + 0));  // bgra0|bgra1|bgra2|bgra3
     const __m128i bgra4 =

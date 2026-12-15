@@ -264,12 +264,22 @@ void VP8LBitWriterWipeOut(VP8LBitWriter* const bw) {
   }
 }
 
-void VP8LBitWriterReset(const VP8LBitWriter* const bw_init,
+VP8LBitWriterState VP8LBitWriterSaveState(const VP8LBitWriter* const bw) {
+  VP8LBitWriterState state;
+  assert(bw->cur >= bw->buf && bw->cur <= bw->end);
+  state.bits = bw->bits;
+  state.used = bw->used;
+  state.cur_offset = (size_t)(bw->cur - bw->buf);
+  state.error = bw->error;
+  return state;
+}
+
+void VP8LBitWriterReset(const VP8LBitWriterState* const bw_init,
                         VP8LBitWriter* const bw) {
   bw->bits = bw_init->bits;
   bw->used = bw_init->used;
-  bw->cur = bw->buf + (bw_init->cur - bw_init->buf);
-  assert(bw->cur <= bw->end);
+  assert(bw_init->cur_offset <= (size_t)(bw->end - bw->buf));
+  bw->cur = bw->buf + bw_init->cur_offset;
   bw->error = bw_init->error;
 }
 
