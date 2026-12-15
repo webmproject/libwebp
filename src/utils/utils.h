@@ -59,6 +59,24 @@ static WEBP_INLINE void WebPDataSet(WebPData* webp_data,
 #endif
 #endif  // WEBP_MAX_ALLOCABLE_MEMORY
 
+#ifdef SIZE_MAX
+#define WEBP_SIZE_MAX SIZE_MAX
+#else
+#define WEBP_SIZE_MAX (~(size_t)0)
+#endif
+
+#ifdef PTRDIFF_MAX
+#define WEBP_PTRDIFF_MAX PTRDIFF_MAX
+#else
+#define WEBP_PTRDIFF_MAX ((ptrdiff_t)(WEBP_SIZE_MAX >> 1))
+#endif
+
+#ifdef UINTPTR_MAX
+#define WEBP_UINTPTR_MAX UINTPTR_MAX
+#else
+#define WEBP_UINTPTR_MAX ((uintptr_t)-1)
+#endif
+
 WEBP_NODISCARD static WEBP_INLINE int CheckSizeOverflow(uint64_t size) {
   return size == (size_t)size;
 }
@@ -232,6 +250,73 @@ WEBP_NODISCARD static WEBP_INLINE int CheckStride(int stride, int step,
   min_stride = (uint64_t)step * (uint64_t)width;
   abs_stride = (stride < 0) ? (uint64_t)-stride : (uint64_t)stride;
   return (abs_stride >= min_stride);
+}
+
+// Returns 1 if 'ptr' is non-NULL and its byte stride ('byte_stride', in bytes),
+// buffer size ('buf_size'), and memory address bounds are valid for a plane of
+// width x height pixels with 'step' bytes per pixel, 0 otherwise.
+// Note: unlike CheckMemoryBounds(), this rejects ptr == NULL, takes a byte
+// stride rather than an element stride, and enforces 'buf_size'.
+WEBP_NODISCARD static WEBP_INLINE int CheckPlaneBounds(const void* ptr,
+                                                       int byte_stride,
+                                                       int step, int width,
+                                                       int height,
+                                                       size_t buf_size) {
+  uint64_t abs_stride, row_span, width_bytes, total_bytes, addr, addr_max;
+
+  if (ptr == NULL || height <= 0 || !CheckStride(byte_stride, step, width)) {
+    return 0;
+  }
+
+  abs_stride =
+      (byte_stride < 0) ? (uint64_t)-byte_stride : (uint64_t)byte_stride;
+  row_span = (uint64_t)(height - 1) * abs_stride;
+  width_bytes = (uint64_t)width * step;
+
+  // Check that the total plane size fits in addressable limits
+  // (WEBP_PTRDIFF_MAX) and within 'buf_size'.
+  // CheckStride() already guarantees width_bytes <= abs_stride <= INT_MAX <=
+  // WEBP_PTRDIFF_MAX.
+  if (row_span > (uint64_t)WEBP_PTRDIFF_MAX - width_bytes) {
+    return 0;
+  }
+
+  total_bytes = row_span + width_bytes;
+  if (total_bytes > buf_size) return 0;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // Mask off AArch64 Top-Byte Ignore (TBI) pointer tags (e.g. HWASan / MTE) so
+  // wraparound checks operate on the 56-bit untagged virtual address space.
+  addr_max = ((uint64_t)1 << 56) - 1;
+  addr = (uint64_t)(uintptr_t)ptr & addr_max;
+#else
+  addr_max = (uint64_t)WEBP_UINTPTR_MAX;
+  addr = (uint64_t)(uintptr_t)ptr;
+#endif
+  if (addr == 0) return 0;
+  if (byte_stride >= 0) {
+    if (total_bytes > addr_max || addr > addr_max - total_bytes) return 0;
+  } else {
+    if (row_span > 0 && addr <= row_span) return 0;
+    if (width_bytes > addr_max || addr > addr_max - width_bytes) return 0;
+  }
+  return 1;
+}
+
+// Returns 1 if 'ptr' is NULL (for optional/unallocated planes), or if element
+// 'stride' (in units of 'step' bytes) and memory address bounds are valid for
+// a plane of width x height pixels with 'step' bytes per pixel, 0 otherwise.
+// Note: unlike CheckPlaneBounds(), this accepts ptr == NULL, scales 'stride' by
+// 'step', and does not enforce a caller buffer size (passes WEBP_SIZE_MAX).
+WEBP_NODISCARD static WEBP_INLINE int CheckMemoryBounds(const void* ptr,
+                                                        int stride, int step,
+                                                        int width, int height) {
+  if (ptr == NULL) return 1;
+  if (step <= 0 || stride > INT_MAX / step || stride < -INT_MAX / step) {
+    return 0;
+  }
+  return CheckPlaneBounds(ptr, stride * step, step, width, height,
+                          WEBP_SIZE_MAX);
 }
 
 // Copy width x height pixels from 'src' to 'dst' honoring the strides.

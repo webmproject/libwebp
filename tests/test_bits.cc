@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <vector>
@@ -508,6 +509,104 @@ TEST(Utils, BitsLog2FloorAndBitsCtz) {
   EXPECT_DEATH(BitsLog2Floor(0), "");
   EXPECT_DEATH(BitsCtz(0), "");
 #endif
+}
+
+TEST(Utils, MaxConstantsMatchNumericLimits) {
+  EXPECT_EQ(WEBP_SIZE_MAX, std::numeric_limits<size_t>::max());
+  EXPECT_EQ(WEBP_PTRDIFF_MAX, std::numeric_limits<ptrdiff_t>::max());
+  EXPECT_EQ(WEBP_UINTPTR_MAX, std::numeric_limits<uintptr_t>::max());
+}
+
+TEST(Utils, CheckStride) {
+  EXPECT_EQ(CheckStride(16, 4, 4), 1);
+  EXPECT_EQ(CheckStride(-16, 4, 4), 1);
+  EXPECT_EQ(CheckStride(15, 4, 4), 0);
+  EXPECT_EQ(CheckStride(-15, 4, 4), 0);
+  EXPECT_EQ(CheckStride(16, 0, 4), 0);
+  EXPECT_EQ(CheckStride(16, 4, 0), 0);
+  EXPECT_EQ(CheckStride(std::numeric_limits<int>::min(), 1, 1), 0);
+}
+
+TEST(Utils, CheckPlaneBounds) {
+  uint8_t buf[64] = {0};
+
+  // Valid forward and flipped (negative-stride) planes.
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 4, 4, 4, sizeof(buf)), 1);
+  EXPECT_EQ(CheckPlaneBounds(buf + 48, -16, 4, 4, 4, sizeof(buf)), 1);
+  // Last row only requires width * step bytes, not full stride padding.
+  EXPECT_EQ(CheckPlaneBounds(buf, 20, 4, 4, 4, 3 * 20 + 16), 1);
+  EXPECT_EQ(CheckPlaneBounds(buf, 20, 4, 4, 4, 3 * 20 + 15), 0);
+
+  // Invalid pointer, dimensions, stride, and buffer size.
+  EXPECT_EQ(CheckPlaneBounds(nullptr, 16, 4, 4, 4, sizeof(buf)), 0);
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 4, 0, 4, sizeof(buf)), 0);
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 4, 4, 0, sizeof(buf)), 0);
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 0, 4, 4, sizeof(buf)), 0);
+  EXPECT_EQ(CheckPlaneBounds(buf, 12, 4, 4, 4, sizeof(buf)), 0);
+  EXPECT_EQ(CheckPlaneBounds(buf, std::numeric_limits<int>::min(), 4, 1, 1,
+                             sizeof(buf)),
+            0);
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 4, 4, 4, sizeof(buf) - 1), 0);
+
+  // Address underflow / wraparound near pointer boundaries.
+  const uint8_t* const low_ptr =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x100));
+  EXPECT_EQ(CheckPlaneBounds(low_ptr, -512, 4, 4, 2, 1024), 0);
+  // Negative-stride row must not land on NULL (addr == row_span).
+  EXPECT_EQ(CheckPlaneBounds(low_ptr, -256, 4, 4, 2, 512), 0);
+  const uint8_t* const low_ptr_plus_one =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x101));
+  EXPECT_EQ(CheckPlaneBounds(low_ptr_plus_one, -256, 4, 4, 2, 512), 1);
+  // Single row (row_span == 0) does not step backward.
+  EXPECT_EQ(CheckPlaneBounds(low_ptr, -256, 4, 4, 1, 512), 1);
+  const uint8_t* const high_ptr =
+      reinterpret_cast<const uint8_t*>(WEBP_UINTPTR_MAX - 8);
+  EXPECT_EQ(CheckPlaneBounds(high_ptr, 16, 4, 4, 1, 64), 0);
+}
+
+TEST(Utils, CheckMemoryBoundsElementStride) {
+  uint8_t buf[64] = {0};
+
+  // CheckMemoryBounds accepts NULL (optional / unallocated planes).
+  EXPECT_EQ(CheckMemoryBounds(nullptr, 0, 4, 0, 0), 1);
+
+  // CheckPlaneBounds with WEBP_SIZE_MAX checks unbounded byte-strided planes.
+  EXPECT_EQ(CheckPlaneBounds(buf, 16, 4, 4, 4, WEBP_SIZE_MAX), 1);
+  EXPECT_EQ(CheckPlaneBounds(buf, 12, 4, 4, 4, WEBP_SIZE_MAX), 0);
+  // Rejects large negative-stride span (addr <= row_span on 64-bit, and
+  // row_span > WEBP_PTRDIFF_MAX on 32-bit where ptrdiff_t is 32 bits).
+  // Use a deterministic synthetic pointer rather than stack buffer 'buf' so
+  // the test does not depend on stack placement or pointer tagging (HWASan).
+  const uint8_t* const synth_ptr =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x100000));
+  EXPECT_EQ(CheckPlaneBounds(synth_ptr, -std::numeric_limits<int>::max(), 4, 2,
+                             100000000, WEBP_SIZE_MAX),
+            0);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // On AArch64 TBI platforms, top-byte tags must not bypass underflow/overflow.
+  const uint8_t* const tagged_ptr = reinterpret_cast<const uint8_t*>(
+      static_cast<uintptr_t>(0x0500000000001000ULL));
+  EXPECT_EQ(CheckPlaneBounds(tagged_ptr, -std::numeric_limits<int>::max(), 4, 2,
+                             100000000, WEBP_SIZE_MAX),
+            0);
+  EXPECT_EQ(CheckPlaneBounds(tagged_ptr, std::numeric_limits<int>::max(), 4, 2,
+                             100000000, WEBP_SIZE_MAX),
+            0);
+#endif
+  // Rejects large positive-stride span (exceeds buf_size on 64-bit, and
+  // row_span > WEBP_PTRDIFF_MAX on 32-bit).
+  EXPECT_EQ(CheckPlaneBounds(buf, std::numeric_limits<int>::max(), 4, 2,
+                             100000000, 64),
+            0);
+
+  // CheckMemoryBounds takes element stride (multiplied by step).
+  EXPECT_EQ(CheckMemoryBounds(buf, 4, 4, 4, 4), 1);
+  EXPECT_EQ(CheckMemoryBounds(buf, 3, 4, 4, 4), 0);
+  // Element stride * step overflow must be rejected.
+  EXPECT_EQ(
+      CheckMemoryBounds(buf, std::numeric_limits<int>::max() / 2, 4, 4, 1), 0);
+  EXPECT_EQ(CheckMemoryBounds(buf, std::numeric_limits<int>::min(), 1, 1, 1),
+            0);
 }
 
 }  //  namespace

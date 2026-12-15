@@ -48,43 +48,6 @@ int WebPPictureInitInternal(WebPPicture* picture, int version) {
 
 //------------------------------------------------------------------------------
 
-#ifndef UINTPTR_MAX
-#define UINTPTR_MAX ((uintptr_t)-1)
-#endif
-
-// Returns 1 if 'ptr' is NULL, or if its stride and memory bounds are valid for
-// a plane of size width x height with 'step' bytes per pixel, 0 otherwise.
-static int CheckMemoryBounds(const void* ptr, int stride, int step, int width,
-                             int height) {
-  uint64_t abs_stride, row_span, width_bytes, total_bytes;
-  uintptr_t addr;
-
-  if (ptr == NULL) return 1;
-  if (width <= 0 || height <= 0 || step <= 0) return 0;
-  if (stride > INT_MAX / step || stride < -INT_MAX / step) return 0;
-  stride *= step;
-  if (!CheckStride(stride, step, width)) return 0;
-
-  abs_stride = (stride < 0) ? (uint64_t)-(int64_t)stride : (uint64_t)stride;
-  row_span = (uint64_t)(height - 1) * abs_stride;
-  width_bytes = (uint64_t)width * (uint64_t)step;
-
-  // Check that the total plane size fits in addressable limits
-  // (WEBP_PTRDIFF_MAX).
-  if (row_span > (uint64_t)WEBP_PTRDIFF_MAX - width_bytes) return 0;
-
-  total_bytes = row_span + width_bytes;
-  addr = (uintptr_t)ptr;
-
-  if (stride >= 0) {
-    if (addr > (uintptr_t)UINTPTR_MAX - (uintptr_t)total_bytes) return 0;
-  } else {
-    if (addr < (uintptr_t)row_span) return 0;
-    if (addr > (uintptr_t)UINTPTR_MAX - (uintptr_t)width_bytes) return 0;
-  }
-  return 1;
-}
-
 int WebPValidatePicture(const WebPPicture* const picture) {
   if (picture == NULL) return 0;
   if (picture->width <= 0 || picture->width > INT_MAX / 4 ||
