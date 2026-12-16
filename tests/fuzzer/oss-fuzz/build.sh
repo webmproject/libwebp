@@ -45,6 +45,9 @@ EXTRA_CMAKE_FLAGS="-DFUZZTEST_COMPATIBILITY_MODE=libfuzzer"
 
 # limit allocation size to reduce spurious OOMs
 WEBP_CFLAGS="$CFLAGS -DWEBP_MAX_IMAGE_SIZE=838860800" # 800MiB
+if [[ "${SANITIZER:-}" == "address" ]]; then
+  WEBP_CFLAGS="${WEBP_CFLAGS} -fsanitize=pointer-subtract"
+fi
 
 export CFLAGS="$WEBP_CFLAGS"
 cmake -S . -B build -DWEBP_BUILD_FUZZTEST=ON ${EXTRA_CMAKE_FLAGS}
@@ -74,7 +77,7 @@ for fuzz_main_file in $FUZZ_TEST_BINARIES_OUT_PATHS; do
 # LLVMFuzzerTestOneInput for fuzzer detection.
 this_dir=\$(dirname "\$0")
 export TEST_DATA_DIRS=\$this_dir/corpus
-export ASAN_OPTIONS="\${ASAN_OPTIONS}:allocator_may_return_null=1"
+export ASAN_OPTIONS="\${ASAN_OPTIONS}:allocator_may_return_null=1:detect_invalid_pointer_pairs=2"
 chmod +x \$this_dir/$fuzz_basename
 \$this_dir/$fuzz_basename --fuzz=$fuzz_entrypoint -- \$@
 chmod -x \$this_dir/$fuzz_basename

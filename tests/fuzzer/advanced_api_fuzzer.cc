@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "./fuzz_utils.h"
@@ -131,9 +133,16 @@ void AdvancedApiTest(std::string_view blob, uint8_t factor_u8, int colorspace,
       VP8StatusCode status;
       if (size & 8) {
         size_t available_size = value + 1;
+        std::unique_ptr<uint8_t[]> prev_buf;
         while (true) {
           if (available_size > size) available_size = size;
-          status = WebPIUpdate(idec, data, available_size);
+          // Allocate while prev_buf is live so WebPIUpdate() sees a distinct
+          // address, and free prev_buf before the call to mirror realloc().
+          auto next_buf = std::make_unique<uint8_t[]>(available_size);
+          std::memcpy(next_buf.get(), data, available_size);
+          prev_buf.reset();
+          status = WebPIUpdate(idec, next_buf.get(), available_size);
+          prev_buf = std::move(next_buf);
           if (status != VP8_STATUS_SUSPENDED || available_size == size) break;
           available_size *= 2;
         }

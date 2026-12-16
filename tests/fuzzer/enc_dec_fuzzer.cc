@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 #include "./fuzz_utils.h"
 #include "src/dsp/cpu.h"
@@ -260,9 +261,16 @@ void EncDecValidTest(bool use_argb, fuzz_utils::WebPPictureCpp pic_cpp,
       size_t step = 1 + (out_size % 64);
       if ((out_size & 2) != 0) {
         size_t avail = step;
+        std::unique_ptr<uint8_t[]> prev_buf;
         while (true) {
           if (avail > idec_size) avail = idec_size;
-          idec_status = WebPIUpdate(idec, idec_data, avail);
+          // Allocate while prev_buf is live so WebPIUpdate() sees a distinct
+          // address, and free prev_buf before the call to mirror realloc().
+          auto next_buf = std::make_unique<uint8_t[]>(avail);
+          std::memcpy(next_buf.get(), idec_data, avail);
+          prev_buf.reset();
+          idec_status = WebPIUpdate(idec, next_buf.get(), avail);
+          prev_buf = std::move(next_buf);
           if (idec_status != VP8_STATUS_SUSPENDED || avail == idec_size) break;
           avail *= 2;
         }

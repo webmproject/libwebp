@@ -20,6 +20,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/flags/flag.h"
@@ -1247,3 +1248,178 @@ TEST(AdvancedApi, RawAndTruncatedChunkIncrementalConsistency) {
     WebPFree(encoded);
   }
 }
+
+namespace {
+
+std::vector<uint8_t> EncodeTestWebP(int width, int height, bool lossless,
+                                    bool with_alpha, int alpha_compression,
+                                    int alpha_filtering, int partitions) {
+  std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const size_t i = 4u * (static_cast<size_t>(y) * width + x);
+      const uint32_t v =
+          static_cast<uint32_t>(x * 37 + y * 17 + ((x * y) ^ (x << 3)));
+      rgba[i + 0] = static_cast<uint8_t>(v & 0xff);
+      rgba[i + 1] = static_cast<uint8_t>((v >> 3) ^ (y * 13));
+      rgba[i + 2] = static_cast<uint8_t>((v >> 5) ^ (x * 29));
+      rgba[i + 3] =
+          with_alpha ? static_cast<uint8_t>((x * 7 + y * 11) & 0xff) : 0xff;
+    }
+  }
+
+  WebPConfig config;
+  CHECK(WebPConfigInit(&config));
+  config.lossless = lossless ? 1 : 0;
+  config.quality = 80.f;
+  config.alpha_compression = alpha_compression;
+  config.alpha_filtering = alpha_filtering;
+  config.partitions = partitions;
+  CHECK(WebPValidateConfig(&config));
+
+  WebPPicture pic;
+  CHECK(WebPPictureInit(&pic));
+  pic.width = width;
+  pic.height = height;
+  pic.use_argb = 1;
+  CHECK(WebPPictureImportRGBA(&pic, rgba.data(), width * 4));
+
+  WebPMemoryWriter writer;
+  WebPMemoryWriterInit(&writer);
+  pic.writer = WebPMemoryWrite;
+  pic.custom_ptr = &writer;
+  CHECK(WebPEncode(&config, &pic));
+  WebPPictureFree(&pic);
+
+  std::vector<uint8_t> encoded(writer.mem, writer.mem + writer.size);
+  WebPMemoryWriterClear(&writer);
+  return encoded;
+}
+
+struct RelocationTestCase {
+  const char* name;
+  const char* filename;  // If nullptr, synthesize with the encoder params.
+  bool lossless;
+  bool with_alpha;
+  int alpha_compression;
+  int alpha_filtering;
+  int partitions;
+};
+
+class IncrementalBufferRelocationTest
+    : public ::testing::TestWithParam<RelocationTestCase> {};
+
+// Exercises WebPIAppend() buffer reallocations (past CHUNK_SIZE = 4096) and
+// WebPIUpdate() with a newly allocated buffer at a guaranteed-distinct address
+// on every call, freeing the previous buffer either before or after the call.
+TEST_P(IncrementalBufferRelocationTest, AppendAndRelocatingUpdateMatchOneShot) {
+  const RelocationTestCase& tc = GetParam();
+  std::vector<uint8_t> data;
+  if (tc.filename != nullptr) {
+    std::string raw;
+    ReadTestFileToStringOrDie(tc.filename, &raw);
+    data.assign(raw.begin(), raw.end());
+  } else {
+    data =
+        EncodeTestWebP(/*width=*/96, /*height=*/96, tc.lossless, tc.with_alpha,
+                       tc.alpha_compression, tc.alpha_filtering, tc.partitions);
+  }
+  // Ensure the bitstream exceeds CHUNK_SIZE (4096) so AppendToMemBuffer()
+  // must reallocate its internal buffer during incremental decoding.
+  ASSERT_GT(data.size(), 4096u);
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ref_config.output.colorspace = MODE_RGBA;
+  ASSERT_EQ(WebPDecode(data.data(), data.size(), &ref_config), VP8_STATUS_OK);
+
+  // 1. WebPIAppend() in small chunks crossing multiple 4096-byte reallocations.
+  for (size_t step : {size_t{7}, size_t{64}}) {
+    SCOPED_TRACE(testing::Message() << "WebPIAppend step=" << step);
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    config.output.colorspace = MODE_RGBA;
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    size_t pos = 0;
+    while (pos < data.size() && status == VP8_STATUS_SUSPENDED) {
+      const size_t n = std::min(step, data.size() - pos);
+      status = WebPIAppend(idec, data.data() + pos, n);
+      pos += n;
+      if (pos < data.size()) {
+        ASSERT_TRUE(status == VP8_STATUS_SUSPENDED || status == VP8_STATUS_OK)
+            << "status=" << status << " pos=" << pos;
+      }
+    }
+    EXPECT_EQ(status, VP8_STATUS_OK);
+    EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+
+  // 2. WebPIUpdate() with a fresh buffer at a guaranteed-distinct address on
+  // every call, freeing the previous buffer either before or after the call.
+  for (bool free_before : {true, false}) {
+    for (size_t step : {size_t{17}, size_t{64}}) {
+      SCOPED_TRACE(testing::Message() << "WebPIUpdate free_before="
+                                      << free_before << " step=" << step);
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.output.colorspace = MODE_RGBA;
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+
+      VP8StatusCode status = VP8_STATUS_SUSPENDED;
+      std::unique_ptr<uint8_t[]> prev_buf;
+      size_t avail = 0;
+      while (avail < data.size() && status == VP8_STATUS_SUSPENDED) {
+        avail = std::min(avail + step, data.size());
+        // Allocate while prev_buf is still live so the address must differ.
+        auto next_buf = std::make_unique<uint8_t[]>(avail);
+        std::memcpy(next_buf.get(), data.data(), avail);
+        if (free_before) {
+          prev_buf.reset();
+        }
+        status = WebPIUpdate(idec, next_buf.get(), avail);
+        prev_buf = std::move(next_buf);
+        if (avail < data.size()) {
+          ASSERT_TRUE(status == VP8_STATUS_SUSPENDED || status == VP8_STATUS_OK)
+              << "status=" << status << " avail=" << avail;
+        }
+      }
+      EXPECT_EQ(status, VP8_STATUS_OK);
+      EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
+      WebPIDelete(idec);
+      WebPFreeDecBuffer(&config.output);
+    }
+  }
+
+  WebPFreeDecBuffer(&ref_config.output);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    IncrementalBufferRelocation, IncrementalBufferRelocationTest,
+    ::testing::Values(
+        RelocationTestCase{"LossySinglePartition", "examples/test.webp", false,
+                           false, 0, 0, 0},
+        RelocationTestCase{"LossyMultiPartition",
+                           "vp80-04-partitions-1404.webp", false, false, 0, 0,
+                           0},
+        RelocationTestCase{"LossyLosslessAlpha", "lossy_alpha1.webp", false,
+                           true, 1, 0, 0},
+        RelocationTestCase{"LossyUncompressedAlphaFilter0", nullptr, false,
+                           true, 0, 0, 2},
+        RelocationTestCase{"LossyUncompressedAlphaFilter1", nullptr, false,
+                           true, 0, 1, 2},
+        RelocationTestCase{"LossyUncompressedAlphaFilter2", nullptr, false,
+                           true, 0, 2, 2},
+        RelocationTestCase{"LossyLosslessAlphaMultiPart", nullptr, false, true,
+                           1, 1, 2},
+        RelocationTestCase{"Lossless", nullptr, true, true, 0, 0, 0}),
+    [](const ::testing::TestParamInfo<RelocationTestCase>& info) {
+      return info.param.name;
+    });
+
+}  // namespace
