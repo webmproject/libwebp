@@ -329,6 +329,48 @@ static uint64_t CombinedShannonEntropy_SSE2(const uint32_t X[256],
 
 //------------------------------------------------------------------------------
 
+static void GetCombinedEntropyUnrefined_SSE2(
+    const uint32_t X[], const uint32_t Y[], int length,
+    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
+    uint32_t* WEBP_RESTRICT const zero_bits) {
+  int i;
+  int prev_nz = -1;
+  uint32_t zbits = 0;
+  uint32_t sum = 0;
+  int nonzeros = 0;
+  uint32_t max_val = 0;
+  uint32_t nonzero_code = 0;
+  uint64_t entropy = 0;
+  const __m128i zero = _mm_setzero_si128();
+
+  for (i = 0; i + 4 <= length; i += 4) {
+    const __m128i x = _mm_loadu_si128((const __m128i*)&X[i]);
+    const __m128i y = _mm_loadu_si128((const __m128i*)&Y[i]);
+    // 4-bit mask where bit k is 1 iff (X[i + k] | Y[i + k]) != 0.
+    int mask = _mm_movemask_ps(_mm_castsi128_ps(
+                   _mm_cmpeq_epi32(_mm_or_si128(x, y), zero))) ^
+               0xf;
+    while (mask != 0) {
+      const int idx = i + BitsCtz((uint32_t)mask);
+      const uint32_t xy = X[idx] + Y[idx];
+      VP8L_VISIT_NONZERO(idx, xy);
+      mask &= mask - 1;
+    }
+  }
+  for (; i < length; ++i) {
+    const uint32_t xy = X[i] + Y[i];
+    if (xy != 0) VP8L_VISIT_NONZERO(i, xy);
+  }
+  bit_entropy->sum = sum;
+  bit_entropy->nonzeros = nonzeros;
+  bit_entropy->max_val = max_val;
+  bit_entropy->nonzero_code = nonzero_code;
+  bit_entropy->entropy = VP8LFastSLog2(sum) - entropy;
+  *zero_bits = zbits;
+}
+
+//------------------------------------------------------------------------------
+
 static int VectorMismatch_SSE2(const uint32_t* const array1,
                                const uint32_t* const array2, int length) {
   int match_len;
@@ -713,6 +755,7 @@ WEBP_TSAN_IGNORE_FUNCTION void VP8LEncDspInitSSE2(void) {
 #if !defined(DONT_USE_COMBINED_SHANNON_ENTROPY_SSE2_FUNC)
   VP8LCombinedShannonEntropy = CombinedShannonEntropy_SSE2;
 #endif
+  VP8LGetCombinedEntropyUnrefined = GetCombinedEntropyUnrefined_SSE2;
   VP8LVectorMismatch = VectorMismatch_SSE2;
   VP8LBundleColorMap = VP8LBundleColorMap_SSE;
 

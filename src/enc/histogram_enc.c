@@ -280,32 +280,18 @@ uint64_t VP8LBitsEntropy(const uint32_t* const array, int n) {
   return BitsEntropyRefine(&entropy);
 }
 
-static uint64_t InitialHuffmanCost(void) {
-  // Small bias because Huffman code length is typically not stored in
-  // full length.
-  static const uint64_t kHuffmanCodeOfHuffmanCodeSize = CODE_LENGTH_CODES * 3;
-  // Subtract a bias of 9.1.
-  return (kHuffmanCodeOfHuffmanCodeSize << LOG_2_PRECISION_BITS) -
-         DivRound(91ll << LOG_2_PRECISION_BITS, 10);
-}
-
-// Finalize the Huffman cost based on streak numbers and length type (<3 or >=3)
-static uint64_t FinalHuffmanCost(const VP8LStreaks* const stats) {
-  // The constants in this function are empirical and got rounded from
-  // their original values in 1/8 when switched to 1/1024.
-  uint64_t retval = InitialHuffmanCost();
-  // Second coefficient: Many zeros in the histogram are covered efficiently
-  // by a run-length encode. Originally 2/8.
-  uint32_t retval_extra = stats->counts[0] * 1600 + 240 * stats->streaks[0][1];
-  // Second coefficient: Constant values are encoded less efficiently, but still
-  // RLE'ed. Originally 6/8.
-  retval_extra += stats->counts[1] * 2640 + 720 * stats->streaks[1][1];
-  // 0s are usually encoded more efficiently than non-0s.
-  // Originally 15/8.
-  retval_extra += 1840 * stats->streaks[0][0];
-  // Originally 26/8.
-  retval_extra += 3360 * stats->streaks[1][0];
-  return retval + ((uint64_t)retval_extra << (LOG_2_PRECISION_BITS - 10));
+// Estimates the Huffman table header size emitted by StoreHuffmanCode().
+static uint64_t FinalHuffmanCost(const VP8LBitEntropy* const bit_entropy,
+                                 uint32_t zero_bits) {
+  // Keep the ~48-bit floor for 0..2 non-zero symbols (matching the
+  // InitialHuffmanCost baseline) so clustering and LZ77 selection preserve
+  // merge incentives on sparse channels.
+  if (bit_entropy->nonzeros == 0 ||
+      (bit_entropy->nonzeros <= 2 && bit_entropy->nonzero_code < 256)) {
+    return 48ull << LOG_2_PRECISION_BITS;
+  }
+  return ((48ull + zero_bits + 3ull * (uint32_t)bit_entropy->nonzeros)
+          << LOG_2_PRECISION_BITS);
 }
 
 // Get the symbol entropy for the distribution 'population'.
@@ -314,18 +300,18 @@ static uint64_t PopulationCost(const uint32_t* const population, int length,
                                uint16_t* const trivial_sym,
                                uint8_t* const is_used) {
   VP8LBitEntropy bit_entropy;
-  VP8LStreaks stats;
-  VP8LGetEntropyUnrefined(population, length, &bit_entropy, &stats);
+  uint32_t zero_bits;
+  VP8LGetEntropyUnrefined(population, length, &bit_entropy, &zero_bits);
   if (trivial_sym != NULL) {
     *trivial_sym = (bit_entropy.nonzeros == 1) ? bit_entropy.nonzero_code
                                                : VP8L_NON_TRIVIAL_SYM;
   }
   if (is_used != NULL) {
-    // The histogram is used if there is at least one non-zero streak.
-    *is_used = (stats.streaks[1][0] != 0 || stats.streaks[1][1] != 0);
+    *is_used = (bit_entropy.nonzeros != 0);
   }
 
-  return BitsEntropyRefine(&bit_entropy) + FinalHuffmanCost(&stats);
+  return BitsEntropyRefine(&bit_entropy) +
+         FinalHuffmanCost(&bit_entropy, zero_bits);
 }
 
 static WEBP_INLINE void GetPopulationInfo(const VP8LHistogram* const histo,
@@ -366,7 +352,7 @@ static WEBP_INLINE uint64_t GetCombinedEntropy(const VP8LHistogram* const h1,
   const uint32_t* X;
   const uint32_t* Y;
   int length;
-  VP8LStreaks stats;
+  uint32_t zero_bits;
   VP8LBitEntropy bit_entropy;
   const int is_h1_used = h1->is_used[index];
   const int is_h2_used = h2->is_used[index];
@@ -381,8 +367,9 @@ static WEBP_INLINE uint64_t GetCombinedEntropy(const VP8LHistogram* const h1,
 
   GetPopulationInfo(h1, index, &X, &length);
   GetPopulationInfo(h2, index, &Y, &length);
-  VP8LGetCombinedEntropyUnrefined(X, Y, length, &bit_entropy, &stats);
-  return BitsEntropyRefine(&bit_entropy) + FinalHuffmanCost(&stats);
+  VP8LGetCombinedEntropyUnrefined(X, Y, length, &bit_entropy, &zero_bits);
+  return BitsEntropyRefine(&bit_entropy) +
+         FinalHuffmanCost(&bit_entropy, zero_bits);
 }
 
 // Estimates the Entropy + Huffman + other block overhead size cost.
@@ -1228,13 +1215,14 @@ int VP8LGetHistoImageSymbols(int xsize, int ysize,
     }
   }
 
-  // Merging 2..8 clusters to 1 omits the histogram_image sub-stream header
-  // (~33 bits for k=2, ~48+3*k bits for k>=3) and skips
-  // HistogramRemapStreaming().
-  if (image_histo->size >= 2 && image_histo->size <= 8) {
+  // Merging 2..MAX_HISTO_GREEDY clusters to 1 omits the histogram_image
+  // sub-stream (~33 header bits for k=2, ~48+3*k for k>=3, plus ~0.25 bits
+  // per tile) and skips HistogramRemapStreaming().
+  if (image_histo->size >= 2 && image_histo->size <= MAX_HISTO_GREEDY) {
     const int k = image_histo->size;
-    const uint64_t himg_overhead = (uint64_t)(k == 2 ? 33 : 48 + 3 * k)
-                                   << LOG_2_PRECISION_BITS;
+    const uint64_t himg_overhead =
+        (uint64_t)((k == 2 ? 33 : 48 + 3 * k) + image_histo_raw_size / 4)
+        << LOG_2_PRECISION_BITS;
     if (k == 2) {
       if (HistogramAddEval(
               image_histo->histograms[1], image_histo->histograms[0],

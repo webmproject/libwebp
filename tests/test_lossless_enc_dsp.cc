@@ -77,6 +77,66 @@ TEST_P(LosslessEncDspTest, AddVectorEq) {
   }
 }
 
+TEST_P(LosslessEncDspTest, GetCombinedEntropyUnrefined) {
+  ResetDSPFunctionPointers();
+  VP8GetCPUInfo = nullptr;
+  VP8LEncDspInit();
+  const VP8LGetCombinedEntropyUnrefinedFunc ref_fn =
+      VP8LGetCombinedEntropyUnrefined;
+
+  ResetDSPFunctionPointers();
+  VP8GetCPUInfo = GetParam();
+  VP8LEncDspInit();
+
+  absl::BitGen bitgen;
+  const int kLengths[] = {0, 1, 3, 7, 8, 9, 15, 17, 40, 280, 300};
+  for (int length : kLengths) {
+    auto x = std::make_unique<uint32_t[]>(length + 1);
+    auto y = std::make_unique<uint32_t[]>(length + 1);
+    for (int mode = 0; mode < 4; ++mode) {
+      for (int i = 0; i < length; ++i) {
+        if (mode == 0) {
+          // All zeros.
+          x[i] = y[i] = 0;
+        } else if (mode == 1) {
+          // Leading/trailing zeros and a gap > 138 when length == 300.
+          const bool active = (i == 2) || (i == length - 2);
+          x[i] = active ? absl::Uniform(bitgen, 1u, 1000u) : 0;
+          y[i] = (i == length - 2) ? absl::Uniform(bitgen, 1u, 1000u) : 0;
+        } else if (mode == 2) {
+          // Sparse random.
+          x[i] = absl::Bernoulli(bitgen, 0.2) ? absl::Uniform(bitgen, 1u, 1000u)
+                                              : 0;
+          y[i] = absl::Bernoulli(bitgen, 0.2) ? absl::Uniform(bitgen, 1u, 1000u)
+                                              : 0;
+        } else {
+          // Dense random.
+          x[i] = absl::Uniform(bitgen, 0u, 1000u);
+          y[i] = absl::Uniform(bitgen, 0u, 1000u);
+        }
+      }
+
+      VP8LBitEntropy e_ref, e_simd;
+      uint32_t z_ref = 0xdeadbeefu, z_simd = 0xdeadbeefu;
+      ref_fn(x.get(), y.get(), length, &e_ref, &z_ref);
+      VP8LGetCombinedEntropyUnrefined(x.get(), y.get(), length, &e_simd,
+                                      &z_simd);
+
+      EXPECT_EQ(e_simd.entropy, e_ref.entropy)
+          << "length=" << length << " mode=" << mode;
+      EXPECT_EQ(e_simd.sum, e_ref.sum)
+          << "length=" << length << " mode=" << mode;
+      EXPECT_EQ(e_simd.nonzeros, e_ref.nonzeros)
+          << "length=" << length << " mode=" << mode;
+      EXPECT_EQ(e_simd.max_val, e_ref.max_val)
+          << "length=" << length << " mode=" << mode;
+      EXPECT_EQ(e_simd.nonzero_code, e_ref.nonzero_code)
+          << "length=" << length << " mode=" << mode;
+      EXPECT_EQ(z_simd, z_ref) << "length=" << length << " mode=" << mode;
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Tests, LosslessEncDspTest,
                          ::testing::ValuesIn(kCPUInfos));
 

@@ -204,6 +204,27 @@ VP8LSubPixels(uint32_t a, uint32_t b) {
     }                                                                      \
   }
 
+// Estimates the Huffman header bits emitted for a contiguous run of 'gap'
+// zero code lengths (codes 0, 17, or 18 in VP8LCreateCompressedHuffmanTree).
+extern const uint8_t kVP8LZeroGapBits[139];
+
+static WEBP_INLINE uint32_t VP8LZeroGapHeaderBits(uint32_t gap) {
+  return (gap <= 138u) ? kVP8LZeroGapBits[gap] : 10u * ((gap + 137u) / 138u);
+}
+
+#define VP8L_VISIT_NONZERO(IDX, VAL)                \
+  do {                                              \
+    const int gap_ = (IDX) - prev_nz - 1;           \
+    assert(gap_ >= 0);                              \
+    zbits += VP8LZeroGapHeaderBits((uint32_t)gap_); \
+    prev_nz = (IDX);                                \
+    sum += (VAL);                                   \
+    ++nonzeros;                                     \
+    nonzero_code = (uint32_t)(IDX);                 \
+    entropy += VP8LFastSLog2(VAL);                  \
+    if (max_val < (VAL)) max_val = (VAL);           \
+  } while (0)
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

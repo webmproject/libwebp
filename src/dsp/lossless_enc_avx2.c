@@ -334,6 +334,48 @@ static uint64_t CombinedShannonEntropy_AVX2(const uint32_t X[256],
 
 //------------------------------------------------------------------------------
 
+static void GetCombinedEntropyUnrefined_AVX2(
+    const uint32_t X[], const uint32_t Y[], int length,
+    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
+    uint32_t* WEBP_RESTRICT const zero_bits) {
+  int i;
+  int prev_nz = -1;
+  uint32_t zbits = 0;
+  uint32_t sum = 0;
+  int nonzeros = 0;
+  uint32_t max_val = 0;
+  uint32_t nonzero_code = 0;
+  uint64_t entropy = 0;
+  const __m256i zero = _mm256_setzero_si256();
+
+  for (i = 0; i + 8 <= length; i += 8) {
+    const __m256i x = _mm256_loadu_si256((const __m256i*)&X[i]);
+    const __m256i y = _mm256_loadu_si256((const __m256i*)&Y[i]);
+    // 8-bit mask where bit k is 1 iff (X[i + k] | Y[i + k]) != 0.
+    int mask = _mm256_movemask_ps(_mm256_castsi256_ps(
+                   _mm256_cmpeq_epi32(_mm256_or_si256(x, y), zero))) ^
+               0xff;
+    while (mask != 0) {
+      const int idx = i + BitsCtz((uint32_t)mask);
+      const uint32_t xy = X[idx] + Y[idx];
+      VP8L_VISIT_NONZERO(idx, xy);
+      mask &= mask - 1;
+    }
+  }
+  for (; i < length; ++i) {
+    const uint32_t xy = X[i] + Y[i];
+    if (xy != 0) VP8L_VISIT_NONZERO(i, xy);
+  }
+  bit_entropy->sum = sum;
+  bit_entropy->nonzeros = nonzeros;
+  bit_entropy->max_val = max_val;
+  bit_entropy->nonzero_code = nonzero_code;
+  bit_entropy->entropy = VP8LFastSLog2(sum) - entropy;
+  *zero_bits = zbits;
+}
+
+//------------------------------------------------------------------------------
+
 static int VectorMismatch_AVX2(const uint32_t* const array1,
                                const uint32_t* const array2, int length) {
   int match_len;
@@ -707,6 +749,7 @@ WEBP_TSAN_IGNORE_FUNCTION void VP8LEncDspInitAVX2(void) {
   VP8LAddVector = AddVector_AVX2;
   VP8LAddVectorEq = AddVectorEq_AVX2;
   VP8LCombinedShannonEntropy = CombinedShannonEntropy_AVX2;
+  VP8LGetCombinedEntropyUnrefined = GetCombinedEntropyUnrefined_AVX2;
   VP8LVectorMismatch = VectorMismatch_AVX2;
   VP8LBundleColorMap = BundleColorMap_AVX2;
 

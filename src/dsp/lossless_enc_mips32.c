@@ -21,7 +21,6 @@
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 static uint64_t FastSLog2Slow_MIPS32(uint32_t v) {
   assert(v >= LOG_LOOKUP_IDX_MAX);
@@ -128,105 +127,6 @@ static uint32_t ExtraCost_MIPS32(const uint32_t* const population, int length) {
   return ((int64_t)temp0 << 32 | temp1);
 }
 
-#define HUFFMAN_COST_PASS                                                  \
-  __asm__ volatile(                                                        \
-      "sll   %[temp1],  %[temp0],    3           \n\t"                     \
-      "addiu %[temp3],  %[streak],   -3          \n\t"                     \
-      "addu  %[temp2],  %[pstreaks], %[temp1]    \n\t"                     \
-      "blez  %[temp3],  1f                       \n\t"                     \
-      "srl   %[temp1],  %[temp1],    1           \n\t"                     \
-      "addu  %[temp3],  %[pcnts],    %[temp1]    \n\t"                     \
-      "lw    %[temp0],  4(%[temp2])              \n\t"                     \
-      "lw    %[temp1],  0(%[temp3])              \n\t"                     \
-      "addu  %[temp0],  %[temp0],    %[streak]   \n\t"                     \
-      "addiu %[temp1],  %[temp1],    1           \n\t"                     \
-      "sw    %[temp0],  4(%[temp2])              \n\t"                     \
-      "sw    %[temp1],  0(%[temp3])              \n\t"                     \
-      "b     2f                                  \n\t"                     \
-      "1:                                        \n\t"                     \
-      "lw    %[temp0],  0(%[temp2])              \n\t"                     \
-      "addu  %[temp0],  %[temp0],    %[streak]   \n\t"                     \
-      "sw    %[temp0],  0(%[temp2])              \n\t"                     \
-      "2:                                        \n\t"                     \
-      : [temp1] "=&r"(temp1), [temp2] "=&r"(temp2), [temp3] "=&r"(temp3),  \
-        [temp0] "+r"(temp0)                                                \
-      : [pstreaks] "r"(pstreaks), [pcnts] "r"(pcnts), [streak] "r"(streak) \
-      : "memory");
-
-// Returns the various RLE counts
-static WEBP_INLINE void GetEntropyUnrefinedHelper(
-    uint32_t val, int i, uint32_t* WEBP_RESTRICT const val_prev,
-    int* WEBP_RESTRICT const i_prev,
-    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
-  int* const pstreaks = &stats->streaks[0][0];
-  int* const pcnts = &stats->counts[0];
-  int temp0, temp1, temp2, temp3;
-  const int streak = i - *i_prev;
-
-  // Gather info for the bit entropy.
-  if (*val_prev != 0) {
-    bit_entropy->sum += (*val_prev) * streak;
-    bit_entropy->nonzeros += streak;
-    bit_entropy->nonzero_code = *i_prev;
-    bit_entropy->entropy += VP8LFastSLog2(*val_prev) * streak;
-    if (bit_entropy->max_val < *val_prev) {
-      bit_entropy->max_val = *val_prev;
-    }
-  }
-
-  // Gather info for the Huffman cost.
-  temp0 = (*val_prev != 0);
-  HUFFMAN_COST_PASS
-
-  *val_prev = val;
-  *i_prev = i;
-}
-
-static void GetEntropyUnrefined_MIPS32(
-    const uint32_t X[], int length,
-    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
-  int i;
-  int i_prev = 0;
-  uint32_t x_prev = X[0];
-
-  memset(stats, 0, sizeof(*stats));
-  VP8LBitEntropyInit(bit_entropy);
-
-  for (i = 1; i < length; ++i) {
-    const uint32_t x = X[i];
-    if (x != x_prev) {
-      GetEntropyUnrefinedHelper(x, i, &x_prev, &i_prev, bit_entropy, stats);
-    }
-  }
-  GetEntropyUnrefinedHelper(0, i, &x_prev, &i_prev, bit_entropy, stats);
-
-  bit_entropy->entropy = VP8LFastSLog2(bit_entropy->sum) - bit_entropy->entropy;
-}
-
-static void GetCombinedEntropyUnrefined_MIPS32(
-    const uint32_t X[], const uint32_t Y[], int length,
-    VP8LBitEntropy* WEBP_RESTRICT const entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
-  int i = 1;
-  int i_prev = 0;
-  uint32_t xy_prev = X[0] + Y[0];
-
-  memset(stats, 0, sizeof(*stats));
-  VP8LBitEntropyInit(entropy);
-
-  for (i = 1; i < length; ++i) {
-    const uint32_t xy = X[i] + Y[i];
-    if (xy != xy_prev) {
-      GetEntropyUnrefinedHelper(xy, i, &xy_prev, &i_prev, entropy, stats);
-    }
-  }
-  GetEntropyUnrefinedHelper(0, i, &xy_prev, &i_prev, entropy, stats);
-
-  entropy->entropy = VP8LFastSLog2(entropy->sum) - entropy->entropy;
-}
-
 #define ASM_START                                 \
   __asm__ volatile(                                     \
     ".set   push                            \n\t"       \
@@ -328,8 +228,6 @@ WEBP_TSAN_IGNORE_FUNCTION void VP8LEncDspInitMIPS32(void) {
   VP8LFastSLog2Slow = FastSLog2Slow_MIPS32;
   VP8LFastLog2Slow = FastLog2Slow_MIPS32;
   VP8LExtraCost = ExtraCost_MIPS32;
-  VP8LGetEntropyUnrefined = GetEntropyUnrefined_MIPS32;
-  VP8LGetCombinedEntropyUnrefined = GetCombinedEntropyUnrefined_MIPS32;
   VP8LAddVector = AddVector_MIPS32;
   VP8LAddVectorEq = AddVectorEq_MIPS32;
 }

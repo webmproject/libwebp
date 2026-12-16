@@ -206,6 +206,44 @@ static uint64_t CombinedShannonEntropy_NEON(const uint32_t X[256],
   return retval;
 }
 
+static void GetCombinedEntropyUnrefined_NEON(
+    const uint32_t X[], const uint32_t Y[], int length,
+    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
+    uint32_t* WEBP_RESTRICT const zero_bits) {
+  int i;
+  int prev_nz = -1;
+  uint32_t zbits = 0;
+  uint32_t sum = 0;
+  int nonzeros = 0;
+  uint32_t max_val = 0;
+  uint32_t nonzero_code = 0;
+  uint64_t entropy = 0;
+
+  for (i = 0; i + 4 <= length; i += 4) {
+    const uint32x4_t x = vld1q_u32(&X[i]);
+    const uint32x4_t y = vld1q_u32(&Y[i]);
+    const uint32x4_t or_xy = vorrq_u32(x, y);
+    const uint32x2_t or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
+    if ((vget_lane_u32(or2, 0) | vget_lane_u32(or2, 1)) != 0) {
+      int k;
+      for (k = 0; k < 4; ++k) {
+        const uint32_t xy = X[i + k] + Y[i + k];
+        if (xy != 0) VP8L_VISIT_NONZERO(i + k, xy);
+      }
+    }
+  }
+  for (; i < length; ++i) {
+    const uint32_t xy = X[i] + Y[i];
+    if (xy != 0) VP8L_VISIT_NONZERO(i, xy);
+  }
+  bit_entropy->sum = sum;
+  bit_entropy->nonzeros = nonzeros;
+  bit_entropy->max_val = max_val;
+  bit_entropy->nonzero_code = nonzero_code;
+  bit_entropy->entropy = VP8LFastSLog2(sum) - entropy;
+  *zero_bits = zbits;
+}
+
 //------------------------------------------------------------------------------
 // Entry point
 
@@ -215,6 +253,7 @@ WEBP_TSAN_IGNORE_FUNCTION void VP8LEncDspInitNEON(void) {
   VP8LSubtractGreenFromBlueAndRed = SubtractGreenFromBlueAndRed_NEON;
   VP8LTransformColor = TransformColor_NEON;
   VP8LCombinedShannonEntropy = CombinedShannonEntropy_NEON;
+  VP8LGetCombinedEntropyUnrefined = GetCombinedEntropyUnrefined_NEON;
 }
 
 #else  // !WEBP_USE_NEON

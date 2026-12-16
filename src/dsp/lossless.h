@@ -199,11 +199,6 @@ extern VP8LCostFunc VP8LExtraCost;
 extern VP8LCombinedShannonEntropyFunc VP8LCombinedShannonEntropy;
 extern VP8LShannonEntropyFunc VP8LShannonEntropy;
 
-typedef struct {      // small struct to hold counters
-  int counts[2];      // index: 0=zero streak, 1=non-zero streak
-  int streaks[2][2];  // [zero/non-zero][streak<3 / streak>=3]
-} VP8LStreaks;
-
 typedef struct {          // small struct to hold bit entropy results
   uint64_t entropy;       // entropy
   uint32_t sum;           // sum of the population
@@ -214,20 +209,20 @@ typedef struct {          // small struct to hold bit entropy results
 
 void VP8LBitEntropyInit(VP8LBitEntropy* const entropy);
 
-// Get the combined symbol bit entropy and Huffman cost stats for the
-// distributions 'X' and 'Y'. Those results can then be refined according to
-// codec specific heuristics.
+// Get the combined symbol bit entropy and zero-gap Huffman header bits for
+// the distributions 'X' and 'Y'. Those results can then be refined according
+// to codec specific heuristics.
 typedef void (*VP8LGetCombinedEntropyUnrefinedFunc)(
     const uint32_t X[], const uint32_t Y[], int length,
     VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats);
+    uint32_t* WEBP_RESTRICT const zero_bits);
 extern VP8LGetCombinedEntropyUnrefinedFunc VP8LGetCombinedEntropyUnrefined;
 
-// Get the entropy for the distribution 'X'.
+// Get the entropy and zero-gap Huffman header bits for the distribution 'X'.
 typedef void (*VP8LGetEntropyUnrefinedFunc)(
     const uint32_t X[], int length,
     VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats);
+    uint32_t* WEBP_RESTRICT const zero_bits);
 extern VP8LGetEntropyUnrefinedFunc VP8LGetEntropyUnrefined;
 
 void VP8LBitsEntropyUnrefined(const uint32_t* WEBP_RESTRICT const array, int n,

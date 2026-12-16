@@ -16,7 +16,6 @@
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "src/dsp/cpu.h"
 #include "src/dsp/dsp.h"
@@ -381,75 +380,76 @@ void VP8LBitsEntropyUnrefined(const uint32_t* WEBP_RESTRICT const array, int n,
   entropy->entropy = VP8LFastSLog2(entropy->sum) - entropy->entropy;
 }
 
-static WEBP_INLINE void GetEntropyUnrefinedHelper(
-    uint32_t val_prev, int i, int i_prev,
-    VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
-  const int streak = i - i_prev;
-
-  // Gather info for the bit entropy and Huffman cost.
-  if (val_prev != 0) {
-    bit_entropy->sum += val_prev * streak;
-    bit_entropy->nonzeros += streak;
-    bit_entropy->nonzero_code = i_prev;
-    bit_entropy->entropy += VP8LFastSLog2(val_prev) * streak;
-    if (bit_entropy->max_val < val_prev) {
-      bit_entropy->max_val = val_prev;
-    }
-    stats->counts[1] += (streak > 3);
-    stats->streaks[1][(streak > 3)] += streak;
-  } else {
-    stats->counts[0] += (streak > 3);
-    stats->streaks[0][(streak > 3)] += streak;
-  }
-}
+// Lookup table for VP8LZeroGapHeaderBits(gap) for 0 <= gap <= 138:
+// gap == 0 -> 0, gap == 1 -> 2, gap == 2 -> 4, 3..10 -> 6, 11..138 -> 10.
+const uint8_t kVP8LZeroGapBits[139] = {
+    0,  2,  4,  6,  6,  6,  6,  6,  6,  6,  6,  10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10};
 
 static void GetEntropyUnrefined_C(
     const uint32_t X[], int length,
     VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
+    uint32_t* WEBP_RESTRICT const zero_bits) {
   int i;
-  int i_prev = 0;
-  uint32_t x_prev = X[0];
+  int prev_nz = -1;
+  uint32_t zbits = 0;
+  uint32_t sum = 0;
+  int nonzeros = 0;
+  uint32_t max_val = 0;
+  uint32_t nonzero_code = 0;
+  uint64_t entropy = 0;
 
-  memset(stats, 0, sizeof(*stats));
-  VP8LBitEntropyInit(bit_entropy);
-
-  for (i = 1; i < length; ++i) {
+  for (i = 0; i < length; ++i) {
     const uint32_t x = X[i];
-    if (x != x_prev) {
-      GetEntropyUnrefinedHelper(x_prev, i, i_prev, bit_entropy, stats);
-      x_prev = x;
-      i_prev = i;
-    }
+    if (x != 0) VP8L_VISIT_NONZERO(i, x);
   }
-  GetEntropyUnrefinedHelper(x_prev, i, i_prev, bit_entropy, stats);
-
-  bit_entropy->entropy = VP8LFastSLog2(bit_entropy->sum) - bit_entropy->entropy;
+  bit_entropy->sum = sum;
+  bit_entropy->nonzeros = nonzeros;
+  bit_entropy->max_val = max_val;
+  bit_entropy->nonzero_code = nonzero_code;
+  bit_entropy->entropy = VP8LFastSLog2(sum) - entropy;
+  *zero_bits = zbits;
 }
 
 static void GetCombinedEntropyUnrefined_C(
     const uint32_t X[], const uint32_t Y[], int length,
     VP8LBitEntropy* WEBP_RESTRICT const bit_entropy,
-    VP8LStreaks* WEBP_RESTRICT const stats) {
-  int i = 1;
-  int i_prev = 0;
-  uint32_t xy_prev = X[0] + Y[0];
+    uint32_t* WEBP_RESTRICT const zero_bits) {
+  int i;
+  int prev_nz = -1;
+  uint32_t zbits = 0;
+  uint32_t sum = 0;
+  int nonzeros = 0;
+  uint32_t max_val = 0;
+  uint32_t nonzero_code = 0;
+  uint64_t entropy = 0;
 
-  memset(stats, 0, sizeof(*stats));
-  VP8LBitEntropyInit(bit_entropy);
-
-  for (i = 1; i < length; ++i) {
-    const uint32_t xy = X[i] + Y[i];
-    if (xy != xy_prev) {
-      GetEntropyUnrefinedHelper(xy_prev, i, i_prev, bit_entropy, stats);
-      xy_prev = xy;
-      i_prev = i;
+  for (i = 0; i + 4 <= length; i += 4) {
+    if ((X[i] | Y[i] | X[i + 1] | Y[i + 1] | X[i + 2] | Y[i + 2] | X[i + 3] |
+         Y[i + 3]) != 0) {
+      int k;
+      for (k = 0; k < 4; ++k) {
+        const uint32_t xy = X[i + k] + Y[i + k];
+        if (xy != 0) VP8L_VISIT_NONZERO(i + k, xy);
+      }
     }
   }
-  GetEntropyUnrefinedHelper(xy_prev, i, i_prev, bit_entropy, stats);
-
-  bit_entropy->entropy = VP8LFastSLog2(bit_entropy->sum) - bit_entropy->entropy;
+  for (; i < length; ++i) {
+    const uint32_t xy = X[i] + Y[i];
+    if (xy != 0) VP8L_VISIT_NONZERO(i, xy);
+  }
+  bit_entropy->sum = sum;
+  bit_entropy->nonzeros = nonzeros;
+  bit_entropy->max_val = max_val;
+  bit_entropy->nonzero_code = nonzero_code;
+  bit_entropy->entropy = VP8LFastSLog2(sum) - entropy;
+  *zero_bits = zbits;
 }
 
 //------------------------------------------------------------------------------

@@ -1280,7 +1280,9 @@ TEST(WebPEnc, TestAlphaStatsInitialized) {
     ASSERT_TRUE(WebPPictureAlloc(&pic));
     for (int i = 0; i < 32 * 32; ++i) {
       pic.argb[i] =
-          (static_cast<uint32_t>(32 + (i & 3) * 60) << 24) | 0x112233u;
+          (static_cast<uint32_t>(32 + ((i * 37 + (i >> 5) * 13) & 0x7f))
+           << 24) |
+          0x112233u;
     }
 
     WebPAuxStats stats;
