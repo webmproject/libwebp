@@ -609,4 +609,24 @@ TEST(Utils, CheckMemoryBoundsElementStride) {
             0);
 }
 
+TEST(Utils, WebPCopyPlane) {
+  const uint8_t src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const uint8_t initial[8] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22};
+  uint8_t dst[8];
+
+  // Non-positive heights, including INT_MIN, leave dst unchanged.
+  const int kNonPositiveHeights[] = {0, -1, std::numeric_limits<int>::min()};
+  for (int height : kNonPositiveHeights) {
+    std::memcpy(dst, initial, sizeof(dst));
+    WebPCopyPlane(src, 4, dst, 4, 4, height);
+    EXPECT_EQ(std::memcmp(dst, initial, sizeof(dst)), 0);
+  }
+
+  // Positive height copies only 'width' bytes per row, honoring strides.
+  std::memcpy(dst, initial, sizeof(dst));
+  WebPCopyPlane(src, 4, dst, 4, 3, 2);
+  const uint8_t expected[8] = {1, 2, 3, 0xdd, 5, 6, 7, 0x22};
+  EXPECT_EQ(std::memcmp(dst, expected, sizeof(dst)), 0);
+}
+
 }  //  namespace
