@@ -49,7 +49,7 @@ static uint32_t AccumulateSSE_SSE2(const uint8_t* src1, const uint8_t* src2,
   uint32_t sse2 = 0;
   if (len >= 16) {
     const int limit = len - 32;
-    int32_t tmp[4];
+    uint32_t tmp[4];
     __m128i sum1;
     __m128i sum = _mm_setzero_si128();
     __m128i a0 = _mm_loadu_si128((const __m128i*)&src1[i]);

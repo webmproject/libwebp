@@ -414,7 +414,7 @@ WEBP_NODISCARD static int Import(WebPPicture* const picture, const uint8_t* rgb,
 
   width = picture->width;
   height = picture->height;
-  if (!CheckStride(rgb_stride, step, width)) {
+  if (!CheckPlaneBounds(rgb, rgb_stride, step, width, height, WEBP_SIZE_MAX)) {
     return WebPEncodingSetError(picture, VP8_ENC_ERROR_BAD_DIMENSION);
   }
 

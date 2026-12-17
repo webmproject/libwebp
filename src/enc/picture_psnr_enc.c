@@ -64,17 +64,30 @@ static double AccumulateLSIM(const uint8_t* src, ptrdiff_t src_stride,
 }
 #undef RADIUS
 
+static double AccumulateSSERow(const uint8_t* src, const uint8_t* ref, int w) {
+  // VP8AccumulateSSE accumulates into uint32_t and requires len <= 65535.
+  const int kMaxChunk = 65535;
+  double row_sse = 0.;
+  int x = 0;
+  while (x < w) {
+    const int chunk = (w - x > kMaxChunk) ? kMaxChunk : (w - x);
+    row_sse += VP8AccumulateSSE(src + x, ref + x, chunk);
+    x += chunk;
+  }
+  return row_sse;
+}
+
 static double AccumulateSSE(const uint8_t* src, ptrdiff_t src_stride,
                             const uint8_t* ref, ptrdiff_t ref_stride, int w,
                             int h) {
   int y;
   double total_sse = 0.;
   for (y = 0; y < h - 1; ++y) {
-    total_sse += VP8AccumulateSSE(src, ref, w);
+    total_sse += AccumulateSSERow(src, ref, w);
     src += src_stride;
     ref += ref_stride;
   }
-  total_sse += VP8AccumulateSSE(src, ref, w);
+  total_sse += AccumulateSSERow(src, ref, w);
   return total_sse;
 }
 

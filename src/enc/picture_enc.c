@@ -25,8 +25,8 @@
 // WebPPicture
 //------------------------------------------------------------------------------
 
-static int DummyWriter(const uint8_t* data, size_t data_size,
-                       const WebPPicture* const picture) {
+int WebPDummyWriter(const uint8_t* data, size_t data_size,
+                    const WebPPicture* const picture) {
   // The following are to prevent 'unused variable' error message.
   (void)data;
   (void)data_size;
@@ -40,7 +40,7 @@ int WebPPictureInitInternal(WebPPicture* picture, int version) {
   }
   if (picture != NULL) {
     memset(picture, 0, sizeof(*picture));
-    picture->writer = DummyWriter;
+    picture->writer = WebPDummyWriter;
     WebPEncodingSetError(picture, VP8_ENC_OK);
   }
   return 1;
@@ -230,22 +230,35 @@ void WebPPictureFree(WebPPicture* picture) {
 // WebPMemoryWriter: Write-to-memory
 
 void WebPMemoryWriterInit(WebPMemoryWriter* writer) {
-  writer->mem = NULL;
-  writer->size = 0;
-  writer->max_size = 0;
+  if (writer != NULL) {
+    writer->mem = NULL;
+    writer->size = 0;
+    writer->max_size = 0;
+  }
 }
 
 int WebPMemoryWrite(const uint8_t* data, size_t data_size,
                     const WebPPicture* picture) {
-  WebPMemoryWriter* const w = (WebPMemoryWriter*)picture->custom_ptr;
+  WebPMemoryWriter* w;
   uint64_t next_size;
+  if (picture == NULL) return 0;
+  if (data_size > 0 && data == NULL) return 0;
+  w = (WebPMemoryWriter*)picture->custom_ptr;
   if (w == NULL) {
     return 1;
+  }
+  if (w->size > w->max_size ||
+      (w->mem == NULL && (w->size > 0 || w->max_size > 0))) {
+    return 0;
+  }
+  if (data_size > WEBP_SIZE_MAX - w->size) {
+    return 0;
   }
   next_size = (uint64_t)w->size + data_size;
   if (next_size > w->max_size) {
     uint8_t* new_mem;
-    uint64_t next_max_size = 2ULL * w->max_size;
+    uint64_t next_max_size =
+        (w->max_size <= WEBP_SIZE_MAX / 2) ? 2ULL * w->max_size : next_size;
     if (next_max_size < next_size) next_max_size = next_size;
     if (next_max_size < 8192ULL) next_max_size = 8192ULL;
     new_mem = (uint8_t*)WebPSafeMalloc(next_max_size, 1);

@@ -333,6 +333,7 @@ int WebPReportProgress(const WebPPicture* const pic, int percent,
 
 int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
   int ok = 0;
+  WebPWriterFunction orig_writer;
   if (pic == NULL) return 0;
 
   pic->error_code = VP8_ENC_OK;  // all ok so far
@@ -347,6 +348,11 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
     return WebPEncodingSetError(pic, VP8_ENC_ERROR_BAD_DIMENSION);
   }
 
+  orig_writer = pic->writer;
+  if (pic->writer == NULL) {
+    pic->writer = WebPDummyWriter;
+  }
+
   if (pic->stats != NULL) memset(pic->stats, 0, sizeof(*pic->stats));
 
   if (!config->lossless) {
@@ -356,7 +362,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
       // Make sure we have YUVA samples.
       if (config->use_sharp_yuv || (config->preprocessing & 4)) {
         if (!WebPPictureSharpARGBToYUVA(pic)) {
-          return 0;
+          goto End;
         }
       } else {
         float dithering = 0.f;
@@ -368,7 +374,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
           dithering = 1.0f + (0.5f - 1.0f) * x2 * x2;
         }
         if (!WebPPictureARGBToYUVADithered(pic, WEBP_YUV420, dithering)) {
-          return 0;
+          goto End;
         }
       }
     }
@@ -378,7 +384,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
     }
 
     enc = InitVP8Encoder(config, pic);
-    if (enc == NULL) return 0;  // pic->error is already set.
+    if (enc == NULL) goto End;  // pic->error is already set.
     // Note: each of the tasks below account for 20% in the progress report.
     ok = VP8EncAnalyze(enc);
 
@@ -400,7 +406,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
   } else {
     // Make sure we have ARGB samples.
     if ((!pic->use_argb || pic->argb == NULL) && !WebPPictureYUVAToARGB(pic)) {
-      return 0;
+      goto End;
     }
 
     if (!config->exact) {
@@ -410,5 +416,7 @@ int WebPEncode(const WebPConfig* config, WebPPicture* pic) {
     ok = VP8LEncodeImage(config, pic);  // Sets pic->error in case of problem.
   }
 
+End:
+  pic->writer = orig_writer;
   return ok;
 }

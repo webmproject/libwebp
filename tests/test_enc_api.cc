@@ -1819,3 +1819,128 @@ TEST(EncIndexDec, Buganizer498966814) {
   WebPFreeDecBuffer(&dec_config.output);
   WebPMemoryWriterClear(&memory_writer);
 }
+
+TEST(Enc, MemoryWriterOverflowAndNullGuards) {
+  WebPMemoryWriterInit(nullptr);
+
+  const uint8_t buf[16] = {1, 2, 3, 4};
+  EXPECT_EQ(WebPMemoryWrite(buf, sizeof(buf), nullptr), 0);
+
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  WebPMemoryWriter writer;
+  WebPMemoryWriterInit(&writer);
+  pic.custom_ptr = &writer;
+
+  EXPECT_EQ(WebPMemoryWrite(nullptr, 1, &pic), 0);
+  EXPECT_EQ(WebPMemoryWrite(nullptr, 0, &pic), 1);
+  ASSERT_EQ(WebPMemoryWrite(buf, sizeof(buf), &pic), 1);
+  EXPECT_EQ(writer.size, sizeof(buf));
+
+  // 64-bit / size_t wraparound: w->size + data_size wraps below w->max_size.
+  const size_t wrap_size = std::numeric_limits<size_t>::max() - 8;
+  EXPECT_EQ(WebPMemoryWrite(buf, wrap_size, &pic), 0);
+  EXPECT_EQ(writer.size, sizeof(buf));
+
+  // Exact SIZE_MAX - size + 1 wraparound.
+  EXPECT_EQ(
+      WebPMemoryWrite(buf, std::numeric_limits<size_t>::max() - writer.size + 1,
+                      &pic),
+      0);
+  EXPECT_EQ(writer.size, sizeof(buf));
+
+  // Exercise w->size > w->max_size independently while writer.mem is non-null.
+  const size_t saved_size = writer.size;
+  writer.size = writer.max_size + 1;
+  EXPECT_EQ(WebPMemoryWrite(buf, 1, &pic), 0);
+  writer.size = saved_size;
+
+  WebPMemoryWriterClear(&writer);
+
+  // Exercise w->mem == nullptr with non-zero max_size independently.
+  writer.mem = nullptr;
+  writer.size = 0;
+  writer.max_size = 64;
+  EXPECT_EQ(WebPMemoryWrite(buf, 1, &pic), 0);
+}
+
+TEST(Enc, EncodeWithNullWriterHonorsHeaderContract) {
+  for (int lossless : {0, 1}) {
+    WebPConfig cfg;
+    ASSERT_TRUE(WebPConfigInit(&cfg));
+    cfg.lossless = lossless;
+
+    WebPPicture pic;
+    ASSERT_TRUE(WebPPictureInit(&pic));
+    pic.use_argb = 1;
+    pic.width = 8;
+    pic.height = 8;
+    ASSERT_TRUE(WebPPictureAlloc(&pic));
+    std::memset(pic.argb, 0x80,
+                static_cast<size_t>(pic.argb_stride) * pic.height * 4);
+
+    // encode.h documents: WebPWriterFunction writer; // can be NULL
+    pic.writer = nullptr;
+    EXPECT_TRUE(WebPEncode(&cfg, &pic));
+    EXPECT_EQ(pic.writer, nullptr);
+    EXPECT_EQ(pic.error_code, VP8_ENC_OK);
+
+    WebPPictureFree(&pic);
+  }
+}
+
+#if !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+TEST(Enc, PlaneDistortionLargeWidthNoOverflowOrAssert) {
+  // 33026 overflows signed int32_t in AccumulateSSE_SSE2 (33026 * 255^2 >
+  // INT32_MAX); 65536 triggers assert(len <= 65535) in AccumulateSSE_C and
+  // wraps uint32_t.
+  for (int w : {1, 16, 33025, 33026, 65535, 65536, 70000, 131072}) {
+    std::vector<uint8_t> zeros(static_cast<size_t>(w), 0);
+    std::vector<uint8_t> ones(static_cast<size_t>(w), 255);
+    float dist = -1.f;
+    float res = -1.f;
+    ASSERT_TRUE(WebPPlaneDistortion(zeros.data(), w, ones.data(), w, w,
+                                    /*height=*/1, /*x_step=*/1, /*type=*/0,
+                                    &dist, &res));
+    const double expected_sse = static_cast<double>(w) * 255.0 * 255.0;
+    EXPECT_NEAR(dist, static_cast<float>(expected_sse),
+                static_cast<float>(expected_sse * 1e-5));
+    EXPECT_NEAR(res, 0.0f, 1e-3f);
+  }
+}
+#endif  // !(defined(WEBP_DISABLE_STATS) || defined(WEBP_REDUCE_SIZE))
+
+TEST(Enc, ImportRejectsInvalidStridesAndBoundsUnderflow) {
+  std::vector<uint8_t> rgba(4 * 4 * 4, 0xff);
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.width = 4;
+  pic.height = 4;
+  pic.use_argb = 1;
+
+  // INT_MIN stride and undersized stride must fail cleanly.
+  EXPECT_FALSE(WebPPictureImportRGBA(&pic, rgba.data(),
+                                     std::numeric_limits<int>::min()));
+  EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_BAD_DIMENSION);
+
+  EXPECT_FALSE(WebPPictureImportRGBA(&pic, rgba.data(), 12));
+  EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_BAD_DIMENSION);
+
+  // Huge negative stride within WEBP_MAX_DIMENSION that underflows address
+  // space (64-bit) or exceeds WEBP_PTRDIFF_MAX (32-bit) must be rejected by
+  // CheckPlaneBounds() past WebPValidatePicture().
+  const uint8_t* const synth_ptr =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x100000));
+  pic.width = 2;
+  pic.height = WEBP_MAX_DIMENSION;
+  EXPECT_FALSE(
+      WebPPictureImportRGBA(&pic, synth_ptr, -std::numeric_limits<int>::max()));
+  EXPECT_EQ(pic.error_code, VP8_ENC_ERROR_BAD_DIMENSION);
+
+  // Valid flipped (negative) stride must still succeed.
+  pic.width = 4;
+  pic.height = 4;
+  const uint8_t* const last_row = rgba.data() + 3 * 16;
+  EXPECT_TRUE(WebPPictureImportRGBA(&pic, last_row, -16));
+  WebPPictureFree(&pic);
+}

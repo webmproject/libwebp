@@ -495,6 +495,10 @@ int VP8FilterStrengthFromDelta(int sharpness, int delta);
 
 // misc utils for picture_*.c:
 
+// Default no-op writer used when picture->writer is NULL.
+int WebPDummyWriter(const uint8_t* data, size_t data_size,
+                    const WebPPicture* const picture);
+
 // Returns true if 'picture' is non-NULL and dimensions/colorspace are within
 // their valid ranges. If returning false, the 'error_code' in 'picture' is
 // updated.

@@ -281,22 +281,13 @@ static WEBP_INLINE int LinearToGamma(uint32_t base_value, int shift) {
 
 #endif  // USE_GAMMA_COMPRESSION
 
-#define SUM4(ptr, step)                                                  \
-  LinearToGamma(GammaToLinear((ptr)[0]) + GammaToLinear((ptr)[(step)]) + \
-                    GammaToLinear((ptr)[rgb_stride]) +                   \
-                    GammaToLinear((ptr)[rgb_stride + (step)]),           \
-                0)
-
-#define SUM2(ptr) \
-  LinearToGamma(GammaToLinear((ptr)[0]) + GammaToLinear((ptr)[rgb_stride]), 1)
-
 //------------------------------------------------------------------------------
 // "Fast" regular RGB->YUV
 
-#define SUM4(ptr, step)                                                  \
-  LinearToGamma(GammaToLinear((ptr)[0]) + GammaToLinear((ptr)[(step)]) + \
-                    GammaToLinear((ptr)[rgb_stride]) +                   \
-                    GammaToLinear((ptr)[rgb_stride + (step)]),           \
+#define SUM4(ptr, step)                                                   \
+  LinearToGamma(GammaToLinear((ptr)[0]) + GammaToLinear((ptr)[(step)]) +  \
+                    GammaToLinear((ptr)[rgb_stride]) +                    \
+                    GammaToLinear((ptr)[(ptrdiff_t)rgb_stride + (step)]), \
                 0)
 
 #define SUM2(ptr) \
@@ -434,11 +425,11 @@ static WEBP_INLINE int LinearToGammaWeighted(const uint8_t* src,
                                              const uint8_t* a_ptr,
                                              uint32_t total_a, int step,
                                              int rgb_stride) {
-  const uint32_t sum =
-      a_ptr[0] * GammaToLinear(src[0]) +
-      a_ptr[step] * GammaToLinear(src[step]) +
-      a_ptr[rgb_stride] * GammaToLinear(src[rgb_stride]) +
-      a_ptr[rgb_stride + step] * GammaToLinear(src[rgb_stride + step]);
+  const uint32_t sum = a_ptr[0] * GammaToLinear(src[0]) +
+                       a_ptr[step] * GammaToLinear(src[step]) +
+                       a_ptr[rgb_stride] * GammaToLinear(src[rgb_stride]) +
+                       a_ptr[(ptrdiff_t)rgb_stride + step] *
+                           GammaToLinear(src[(ptrdiff_t)rgb_stride + step]);
   assert(total_a > 0 && total_a <= 4 * 0xff);
 #if defined(USE_INVERSE_ALPHA_TABLE)
   assert((uint64_t)sum * kInvAlpha[total_a] < ((uint64_t)1 << 32));
