@@ -305,8 +305,10 @@ static int BuildPackedTable(HTreeGroup* const htree_group,
 }
 
 WEBP_NODISCARD static int ReadHuffmanCodeLengths(
-    VP8LDecoder* const dec, const int* const code_length_code_lengths,
-    int num_symbols, int* const code_lengths) {
+    VP8LDecoder* const dec,
+    const int* const WEBP_COUNTED_BY(NUM_CODE_LENGTH_CODES)
+        code_length_code_lengths,
+    int num_symbols, int* const WEBP_COUNTED_BY(num_symbols) code_lengths) {
   int ok = 0;
   VP8StatusCode status = VP8_STATUS_BITSTREAM_ERROR;
   VP8LBitReader* const br = &dec->br;
@@ -315,17 +317,13 @@ WEBP_NODISCARD static int ReadHuffmanCodeLengths(
   int max_symbol;
   int prev_code_len = DEFAULT_CODE_LENGTH;
   HuffmanTables tables;
-  const int* WEBP_BIDI_INDEXABLE const bounded_code_lengths =
-      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          const int*, code_length_code_lengths,
-          NUM_CODE_LENGTH_CODES * sizeof(*code_length_code_lengths));
 
   if (!VP8LHuffmanTablesAllocate(1 << LENGTHS_TABLE_BITS, &tables)) {
     status = VP8_STATUS_OUT_OF_MEMORY;
     goto End;
   }
   size = VP8LBuildHuffmanTable(&tables, LENGTHS_TABLE_BITS,
-                               bounded_code_lengths, NUM_CODE_LENGTH_CODES);
+                               code_length_code_lengths, NUM_CODE_LENGTH_CODES);
   if (size < 0) status = VP8_STATUS_OUT_OF_MEMORY;
   if (size <= 0) goto End;
 
@@ -376,17 +374,22 @@ End:
 }
 
 // 'code_lengths' is pre-allocated temporary buffer, used for creating Huffman
-// tree.
-WEBP_NODISCARD static int ReadHuffmanCode(int alphabet_size,
-                                          VP8LDecoder* const dec,
-                                          int* const code_lengths,
-                                          HuffmanTables* const table) {
+// tree. It holds 'code_lengths_size' elements, which must be at least
+// 'alphabet_size' and at least NUM_LITERAL_CODES (simple codes can store a
+// symbol up to 255 even for a smaller alphabet).
+WEBP_NODISCARD static int ReadHuffmanCode(
+    int alphabet_size, VP8LDecoder* const dec,
+    int* const WEBP_COUNTED_BY(code_lengths_size) code_lengths,
+    int code_lengths_size, HuffmanTables* const table) {
   int ok = 0;
   int size = 0;
   VP8LBitReader* const br = &dec->br;
   const int simple_code = VP8LReadBits(br, 1);
 
-  WEBP_UNSAFE_MEMSET(code_lengths, 0, alphabet_size * sizeof(*code_lengths));
+  assert(alphabet_size <= code_lengths_size);
+  assert(code_lengths_size >= NUM_LITERAL_CODES);
+  (void)code_lengths_size;  // Only used by asserts and -fbounds-safety.
+  memset(code_lengths, 0, alphabet_size * sizeof(*code_lengths));
 
   if (simple_code) {  // Read symbols, codes & code lengths directly.
     const int num_symbols = VP8LReadBits(br, 1) + 1;
@@ -416,11 +419,8 @@ WEBP_NODISCARD static int ReadHuffmanCode(int alphabet_size,
 
   ok = ok && !br->eos;
   if (ok) {
-    const int* WEBP_BIDI_INDEXABLE const bounded_code_lengths =
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const int*, code_lengths,
-                                         alphabet_size * sizeof(int));
-    size = VP8LBuildHuffmanTable(table, HUFFMAN_TABLE_BITS,
-                                 bounded_code_lengths, alphabet_size);
+    size = VP8LBuildHuffmanTable(table, HUFFMAN_TABLE_BITS, code_lengths,
+                                 alphabet_size);
   }
   if (!ok || size <= 0) {
     return VP8LSetError(dec, (size < 0) ? VP8_STATUS_OUT_OF_MEMORY
@@ -440,7 +440,7 @@ WEBP_NODISCARD static int ReadHuffmanCodes(VP8LDecoder* const dec, int xsize,
   HuffmanTables* huffman_tables = &hdr->huffman_tables;
   int num_htree_groups = 1;
   int num_htree_groups_max = 1;
-  int* mapping = NULL;
+  int* WEBP_BIDI_INDEXABLE mapping = NULL;
   int ok = 0;
 
   // Check the table has been 0 initialized (through InitMetadata).
@@ -484,8 +484,7 @@ WEBP_NODISCARD static int ReadHuffmanCodes(VP8LDecoder* const dec, int xsize,
       }
       // -1 means a value is unmapped, and therefore unused in the Huffman
       // image.
-      WEBP_UNSAFE_MEMSET(mapping, 0xff,
-                         num_htree_groups_max * sizeof(*mapping));
+      memset(mapping, 0xff, num_htree_groups_max * sizeof(*mapping));
       for (num_htree_groups = 0, i = 0; i < huffman_pixs; ++i) {
         // Get the current mapping for the group and remap the Huffman image.
         int* const mapped_group = &mapping[huffman_image[i]];
@@ -526,16 +525,16 @@ Error:
   return ok;
 }
 
-int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
-                           int num_htree_groups_max, const int* const mapping,
-                           VP8LDecoder* const dec,
-                           HuffmanTables* const huffman_tables,
-                           HTreeGroup** const htree_groups) {
+int ReadHuffmanCodesHelper(
+    int color_cache_bits, int num_htree_groups, int num_htree_groups_max,
+    const int* const WEBP_COUNTED_BY_OR_NULL(num_htree_groups_max) mapping,
+    VP8LDecoder* const dec, HuffmanTables* const huffman_tables,
+    HTreeGroup** const htree_groups) {
   int i, j, ok = 0;
   const int max_alphabet_size =
       kAlphabetSize[0] + ((color_cache_bits > 0) ? 1 << color_cache_bits : 0);
   const int table_size = kTableSize[color_cache_bits];
-  int* code_lengths = NULL;
+  int* WEBP_BIDI_INDEXABLE code_lengths = NULL;
   int total_huffman_table_size;
 
   *htree_groups = NULL;
@@ -581,7 +580,8 @@ int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
           alphabet_size += (1 << color_cache_bits);
         }
         // Passing in NULL so that nothing gets filled.
-        if (!ReadHuffmanCode(alphabet_size, dec, code_lengths, NULL)) {
+        if (!ReadHuffmanCode(alphabet_size, dec, code_lengths,
+                             max_alphabet_size, NULL)) {
           goto Error;
         }
       }
@@ -598,8 +598,8 @@ int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
         if (j == 0 && color_cache_bits > 0) {
           alphabet_size += (1 << color_cache_bits);
         }
-        size =
-            ReadHuffmanCode(alphabet_size, dec, code_lengths, huffman_tables);
+        size = ReadHuffmanCode(alphabet_size, dec, code_lengths,
+                               max_alphabet_size, huffman_tables);
         htrees[j] = huffman_tables->curr_segment->curr_table;
         if (size == 0) {
           goto Error;

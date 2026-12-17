@@ -12,11 +12,16 @@
 //  Test Huffman utility.
 
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "src/dec/vp8li_dec.h"
+#include "src/utils/bit_reader_utils.h"
 #include "src/utils/huffman_utils.h"
+#include "src/webp/decode.h"
 #include "src/webp/format_constants.h"
 
 using std::vector;
@@ -156,3 +161,134 @@ TEST(Huffman, TablesBounds) {
     DoTablesBoundsTest(green_code_lengths_hist[i], table_size[i]);
   }
 }
+
+namespace {
+
+// Writes values LSB first, as read by VP8LReadBits().
+class LosslessBitWriter {
+ public:
+  void Put(uint32_t value, int num_bits) {
+    for (int i = 0; i < num_bits; ++i) {
+      if (num_bits_ % 8 == 0) bytes_.push_back(0);
+      if ((value >> i) & 1) bytes_.back() |= 1 << (num_bits_ % 8);
+      ++num_bits_;
+    }
+  }
+  // Simple code with a single 8-bit symbol.
+  void PutSimpleCode(int symbol) {
+    Put(1, 1);  // simple_code
+    Put(0, 1);  // num_symbols - 1
+    Put(1, 1);  // first_symbol_len_code: 8 bits
+    Put(symbol, 8);
+  }
+  // Normal code whose code length code has two 1-bit codes: '0' for the
+  // literal length 1 and '1' for code 18 (repeat zero 11 to 138 times). The
+  // code lengths are two 1s followed by repeated zeros of the given counts.
+  void PutCodeLengthsWithZeroRuns(const vector<int>& zero_runs) {
+    Put(0, 1);  // simple_code
+    Put(0, 4);  // num_codes - 4: lengths of codes 17, 18, 0 and 1 follow
+    Put(0, 3);  // code 17
+    Put(1, 3);  // code 18
+    Put(0, 3);  // code 0
+    Put(1, 3);  // code 1
+    Put(0, 1);  // no max_symbol
+    Put(0, 1);  // length 1
+    Put(0, 1);  // length 1
+    for (const int run : zero_runs) {
+      Put(1, 1);  // code 18
+      Put(run - 11, 7);
+    }
+  }
+  vector<uint8_t> Finish() {
+    // Padding so that the bit reader does not reach the end of the stream.
+    for (int i = 0; i < 8; ++i) bytes_.push_back(0);
+    return bytes_;
+  }
+
+ private:
+  vector<uint8_t> bytes_;
+  int num_bits_ = 0;
+};
+
+// Calls ReadHuffmanCodesHelper() on 'data' without a color cache and returns
+// its result and status.
+int RunReadHuffmanCodesHelper(const vector<uint8_t>& data, int num_htree_groups,
+                              int num_htree_groups_max, const int* mapping,
+                              VP8StatusCode* const status) {
+  VP8LDecoder* const dec = VP8LNew();
+  *status = VP8_STATUS_OUT_OF_MEMORY;
+  if (dec == nullptr) return -1;
+  VP8LInitBitReader(&dec->br, data.data(), data.size());
+  HuffmanTables huffman_tables;
+  memset(&huffman_tables, 0, sizeof(huffman_tables));
+  HTreeGroup* htree_groups = nullptr;
+  const int ok = ReadHuffmanCodesHelper(
+      /*color_cache_bits=*/0, num_htree_groups, num_htree_groups_max, mapping,
+      dec, &huffman_tables, &htree_groups);
+  *status = dec->status;
+  VP8LHtreeGroupsFree(htree_groups);
+  VP8LHuffmanTablesDeallocate(&huffman_tables);
+  VP8LDelete(dec);
+  return ok;
+}
+
+// The five codes of a group are, in order: green, red, blue, alpha, distance.
+TEST(Huffman, ReadSimpleCodes) {
+  LosslessBitWriter bw;
+  for (int i = 0; i < 4; ++i) bw.PutSimpleCode(255);
+  bw.PutSimpleCode(NUM_DISTANCE_CODES - 1);
+  VP8StatusCode status;
+  EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 1, nullptr, &status), 1);
+  EXPECT_EQ(status, VP8_STATUS_OK);
+}
+
+// A simple code can store a symbol up to 255, above the size of the distance
+// alphabet. The code lengths buffer is large enough for it, and the code is
+// rejected as it has no symbol within the alphabet.
+TEST(Huffman, ReadSimpleCodeSymbolAboveAlphabetSize) {
+  LosslessBitWriter bw;
+  for (int i = 0; i < 4; ++i) bw.PutSimpleCode(0);
+  bw.PutSimpleCode(255);
+  VP8StatusCode status;
+  EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 1, nullptr, &status), 0);
+  EXPECT_EQ(status, VP8_STATUS_BITSTREAM_ERROR);
+}
+
+// The code lengths of the green code (280 symbols without color cache) are
+// filled exactly, then by one run past the end of the alphabet.
+TEST(Huffman, ReadCodeLengthsRepeatBounds) {
+  const int kGreenAlphabetSize = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
+  ASSERT_EQ(2 + 138 + 129 + 11, kGreenAlphabetSize);
+  {
+    LosslessBitWriter bw;
+    bw.PutCodeLengthsWithZeroRuns({138, 129, 11});
+    for (int i = 0; i < 4; ++i) bw.PutSimpleCode(0);
+    VP8StatusCode status;
+    EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 1, nullptr, &status),
+              1);
+    EXPECT_EQ(status, VP8_STATUS_OK);
+  }
+  {
+    LosslessBitWriter bw;
+    bw.PutCodeLengthsWithZeroRuns({138, 129, 12});
+    for (int i = 0; i < 4; ++i) bw.PutSimpleCode(0);
+    VP8StatusCode status;
+    EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 1, nullptr, &status),
+              0);
+    EXPECT_EQ(status, VP8_STATUS_BITSTREAM_ERROR);
+  }
+}
+
+// With a mapping, the groups mapped to -1 are read but not stored.
+TEST(Huffman, ReadCodesWithMapping) {
+  const int mapping[3] = {-1, 0, -1};
+  LosslessBitWriter bw;
+  for (int i = 0; i < 3 * HUFFMAN_CODES_PER_META_CODE; ++i) {
+    bw.PutSimpleCode(i % HUFFMAN_CODES_PER_META_CODE == 4 ? 0 : 255);
+  }
+  VP8StatusCode status;
+  EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 3, mapping, &status), 1);
+  EXPECT_EQ(status, VP8_STATUS_OK);
+}
+
+}  // namespace

@@ -142,8 +142,9 @@ void VP8LDelete(VP8LDecoder* const dec);
 // limit memory usage.
 WEBP_NODISCARD int ReadHuffmanCodesHelper(
     int color_cache_bits, int num_htree_groups, int num_htree_groups_max,
-    const int* const mapping, VP8LDecoder* const dec,
-    HuffmanTables* const huffman_tables, HTreeGroup** const htree_groups);
+    const int* const WEBP_COUNTED_BY_OR_NULL(num_htree_groups_max) mapping,
+    VP8LDecoder* const dec, HuffmanTables* const huffman_tables,
+    HTreeGroup** const htree_groups);
 
 // Returns the number of rows to allocate in a sliding window buffer of width
 // 'width' and image height 'height' that needs to retain at least
