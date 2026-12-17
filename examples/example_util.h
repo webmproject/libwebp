@@ -54,7 +54,10 @@ typedef struct {
 // Initializes the structure from the command-line parameters. If there is
 // only one parameter and it does not start with a '-', then it is assumed to
 // be a file name. This file will be read and tokenized into command-line
-// arguments. The content of 'args' is overwritten.
+// arguments separated by whitespace. Arguments enclosed in matching single or
+// double quotes (with no backslash escaping) may contain whitespace; the
+// opening quote must start the argument and the closing quote must be followed
+// by whitespace or EOF. The content of 'args' is overwritten.
 // Returns false in case of error (memory allocation failure, non
 // existing file, too many arguments, ...).
 int ExUtilInitCommandLineArguments(int argc, const char* argv[],

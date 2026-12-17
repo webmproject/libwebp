@@ -110,15 +110,38 @@ int ExUtilInitCommandLineArguments(int argc, const char* argv[],
     }
 
     argc = 0;
-    for (cur = strtok((char*)args->argv_data.bytes, sep); cur != NULL;
-         cur = strtok(NULL, sep)) {
+    cur = (char*)args->argv_data.bytes;
+    while (1) {
+      char* arg;
+      cur += strspn(cur, sep);
+      if (*cur == '\0') break;
       if (argc == MAX_ARGC) {
         fprintf(stderr, "ERROR: Arguments limit %d reached\n", MAX_ARGC);
         ExUtilDeleteCommandLineArguments(args);
         return 0;
       }
-      assert(strlen(cur) != 0);
-      args->argv[argc++] = cur;
+      if (*cur == '\'' || *cur == '"') {
+        const char quote = *cur++;
+        char* const end = strchr(cur, quote);
+        if (end == NULL) {
+          fprintf(stderr, "ERROR: Unterminated quote in arguments file\n");
+          ExUtilDeleteCommandLineArguments(args);
+          return 0;
+        }
+        if (end[1] != '\0' && strchr(sep, end[1]) == NULL) {
+          fprintf(stderr, "ERROR: Expected whitespace after closing quote\n");
+          ExUtilDeleteCommandLineArguments(args);
+          return 0;
+        }
+        *end = '\0';
+        arg = cur;
+        cur = end + 1;
+      } else {
+        arg = cur;
+        cur += strcspn(cur, sep);
+        if (*cur != '\0') *cur++ = '\0';
+      }
+      args->argv[argc++] = arg;
     }
     args->argc = argc;
   }
