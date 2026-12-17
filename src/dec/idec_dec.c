@@ -99,7 +99,8 @@ struct WebPIDecoder {
   size_t chunk_bytes_left;  // Unreceived bytes remaining in the VP8/VP8L chunk
                             // (0 if chunk_size == CHUNK_SIZE_UNKNOWN).
 
-  int last_mb_y;  // last row reached for intra-mode decoding
+  int last_mb_y;       // last row reached for intra-mode decoding
+  int output_flipped;  // true if params.output was flipped for decoding
 
   InputPositions positions;  // see SaveInputPositions()
 };
@@ -379,24 +380,30 @@ WEBP_NODISCARD static int CheckMemBufferMode(MemBuffer* const mem,
   return 1;
 }
 
+WEBP_NODISCARD static VP8StatusCode RestoreFlippedOutput(
+    WebPIDecoder* const idec) {
+  if (idec->output_flipped) {
+    idec->output_flipped = 0;
+    return WebPFlipBuffer(idec->params.output);
+  }
+  return VP8_STATUS_OK;
+}
+
 static VP8StatusCode IDecError(WebPIDecoder* const idec, VP8StatusCode error) {
   if (idec->state == STATE_VP8_DATA) {
     // Synchronize the thread, clean-up and check for errors.
     (void)VP8ExitCritical((VP8Decoder*)idec->dec, &idec->io);
   }
+  (void)RestoreFlippedOutput(idec);
   idec->state = STATE_ERROR;
   return error;
 }
 
 // To be called last.
 WEBP_NODISCARD static VP8StatusCode FinishDecoding(WebPIDecoder* const idec) {
-  const WebPDecoderOptions* const options = idec->params.options;
   WebPDecBuffer* const output = idec->params.output;
-
-  if (options != NULL && options->flip) {
-    const VP8StatusCode status = WebPFlipBuffer(output);
-    if (status != VP8_STATUS_OK) return IDecError(idec, status);
-  }
+  const VP8StatusCode flip_status = RestoreFlippedOutput(idec);
+  if (flip_status != VP8_STATUS_OK) return IDecError(idec, flip_status);
   if (idec->final_output != NULL) {
     const VP8StatusCode status = WebPCopyDecBufferPixels(
         output, idec->final_output);  // do the slow-copy
@@ -579,6 +586,7 @@ static VP8StatusCode DecodePartition0(WebPIDecoder* const idec) {
   if (dec->status != VP8_STATUS_OK) {
     return IDecError(idec, dec->status);
   }
+  idec->output_flipped = (params->options != NULL && params->options->flip);
   // This change must be done before calling VP8InitFrame()
   dec->mt_method =
       VP8GetThreadMethod(params->options, NULL, io->width, io->height);
@@ -711,6 +719,7 @@ static VP8StatusCode DecodeVP8LHeader(WebPIDecoder* const idec) {
   if (dec->status != VP8_STATUS_OK) {
     return IDecError(idec, dec->status);
   }
+  idec->output_flipped = (params->options != NULL && params->options->flip);
 
   idec->state = STATE_VP8L_DATA;
   return VP8_STATUS_OK;
@@ -851,6 +860,7 @@ void WebPIDelete(WebPIDecoder* idec) {
       VP8LDelete((VP8LDecoder*)idec->dec);
     }
   }
+  (void)RestoreFlippedOutput(idec);
   ClearMemBuffer(&idec->mem);
   WebPFreeDecBuffer(&idec->output);
   WebPSafeFree(idec);

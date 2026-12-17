@@ -1323,4 +1323,273 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+// Truncates the VP8/VP8L chunk payload of a single-chunk RIFF WebP by
+// 'cut_bytes' and updates the RIFF and chunk size headers accordingly so that
+// incremental decoding parses headers successfully and then fails with
+// VP8_STATUS_BITSTREAM_ERROR at end-of-chunk.
+std::vector<uint8_t> MakeTruncatedChunkWebP(const std::vector<uint8_t>& valid,
+                                            size_t cut_bytes) {
+  const uint32_t payload_size = valid[16] | (uint32_t{valid[17]} << 8) |
+                                (uint32_t{valid[18]} << 16) |
+                                (uint32_t{valid[19]} << 24);
+  EXPECT_GT(payload_size, cut_bytes + 32u);
+  const uint32_t short_size = payload_size - static_cast<uint32_t>(cut_bytes);
+  EXPECT_GE(valid.size(), 20u + short_size);
+
+  std::vector<uint8_t> bad(valid.begin(), valid.begin() + 20 + short_size);
+  const uint32_t riff_size = 12u + short_size;
+  bad[4] = static_cast<uint8_t>(riff_size & 0xff);
+  bad[5] = static_cast<uint8_t>((riff_size >> 8) & 0xff);
+  bad[6] = static_cast<uint8_t>((riff_size >> 16) & 0xff);
+  bad[7] = static_cast<uint8_t>((riff_size >> 24) & 0xff);
+  bad[16] = static_cast<uint8_t>(short_size & 0xff);
+  bad[17] = static_cast<uint8_t>((short_size >> 8) & 0xff);
+  bad[18] = static_cast<uint8_t>((short_size >> 16) & 0xff);
+  bad[19] = static_cast<uint8_t>((short_size >> 24) & 0xff);
+  return bad;
+}
+
+std::vector<uint8_t> EncodeOpaqueTestWebP(int width, int height,
+                                          bool lossless) {
+  return EncodeTestWebP(width, height, lossless, /*with_alpha=*/false,
+                        /*alpha_compression=*/0, /*alpha_filtering=*/0,
+                        /*partitions=*/0);
+}
+
+// Owns caller-allocated external RGBA or YUVA output buffers and binds them to
+// a WebPDecoderConfig configured with options.flip = 1.
+struct ExternalFlipConfig {
+  ExternalDecBuffer buf;
+  WebPDecoderConfig config;
+
+  bool Init(int width, int height, WEBP_CSP_MODE mode,
+            bool use_threads = false) {
+    if (!WebPInitDecoderConfig(&config)) return false;
+    config.options.flip = 1;
+    config.options.use_threads = use_threads ? 1 : 0;
+    return buf.Init(width, height, mode, &config.output);
+  }
+
+  void ExpectRestored() const {
+    EXPECT_TRUE(buf.DescriptorMatches(config.output));
+  }
+};
+
+// Advances an incremental decoder in 'step'-byte increments until
+// WebPAllocateDecBuffer() has succeeded (and flipped config.output) while the
+// decoder remains in VP8_STATUS_SUSPENDED.
+void FeedUntilOutputAllocated(WebPIDecoder* idec,
+                              const std::vector<uint8_t>& webp, size_t step,
+                              bool use_update) {
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  size_t pos = 0;
+  while (pos < webp.size() && status == VP8_STATUS_SUSPENDED &&
+         WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr) ==
+             nullptr) {
+    const size_t chunk = std::min(step, webp.size() - pos);
+    status = use_update ? WebPIUpdate(idec, webp.data(), pos + chunk)
+                        : WebPIAppend(idec, webp.data() + pos, chunk);
+    pos += chunk;
+  }
+  ASSERT_EQ(status, VP8_STATUS_SUSPENDED);
+  ASSERT_NE(WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr),
+            nullptr);
+}
+
+// Feeds all but the final byte of 'truncated_webp' so output allocation and
+// flipping occur while suspended, then feeds the last byte to trigger
+// IDecError() with VP8_STATUS_BITSTREAM_ERROR.
+void FeedTruncatedToError(WebPIDecoder* idec,
+                          const std::vector<uint8_t>& truncated_webp,
+                          bool use_update) {
+  const size_t prefix = truncated_webp.size() - 1;
+  ASSERT_EQ(use_update ? WebPIUpdate(idec, truncated_webp.data(), prefix)
+                       : WebPIAppend(idec, truncated_webp.data(), prefix),
+            VP8_STATUS_SUSPENDED);
+  ASSERT_NE(WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr),
+            nullptr);
+  const VP8StatusCode status =
+      use_update
+          ? WebPIUpdate(idec, truncated_webp.data(), truncated_webp.size())
+          : WebPIAppend(idec, truncated_webp.data() + prefix,
+                        truncated_webp.size() - prefix);
+  ASSERT_EQ(status, VP8_STATUS_BITSTREAM_ERROR);
+}
+
+// Verifies that after cleaning up an incremental decode, 'ext->config' retains
+// its original external buffer parameters and can be reused to decode a taller
+// image into the same buffer.
+void ExpectConfigReuseWithTallerImage(ExternalFlipConfig* ext,
+                                      const std::vector<uint8_t>& tall_webp) {
+  WebPFreeDecBuffer(&ext->config.output);
+  ext->ExpectRestored();
+  EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &ext->config),
+            VP8_STATUS_OK);
+  ext->ExpectRestored();
+  WebPFreeDecBuffer(&ext->config.output);
+}
+
 }  // namespace
+
+// Verifies that cancelling an in-progress incremental decode via WebPIDelete()
+// while VP8_STATUS_SUSPENDED restores a flipped external RGBA or YUVA buffer
+// (lossy and lossless, WebPIAppend and WebPIUpdate) so the config can be reused
+// for a taller image.
+TEST(AdvancedApi, IncrementalFlipRestoresExternalBufferOnCancel) {
+  constexpr int kWidth = 64;
+  constexpr int kSmallHeight = 32;
+  constexpr int kTallHeight = 64;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> small_webp =
+        EncodeOpaqueTestWebP(kWidth, kSmallHeight, lossless);
+    const std::vector<uint8_t> tall_webp =
+        EncodeOpaqueTestWebP(kWidth, kTallHeight, lossless);
+
+    for (bool use_update : {false, true}) {
+      for (WEBP_CSP_MODE mode : {MODE_RGBA, MODE_YUVA}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "lossless=" << lossless << " use_update=" << use_update
+                     << " mode=" << mode);
+        ExternalFlipConfig ext;
+        ASSERT_TRUE(ext.Init(kWidth, kTallHeight, mode));
+
+        WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &ext.config);
+        ASSERT_NE(idec, nullptr);
+        ASSERT_NO_FATAL_FAILURE(FeedUntilOutputAllocated(
+            idec, small_webp, /*step=*/64, use_update));
+
+        // Cancel incremental decode while suspended and verify restoration.
+        WebPIDelete(idec);
+        ExpectConfigReuseWithTallerImage(&ext, tall_webp);
+      }
+    }
+  }
+}
+
+// Verifies that hitting a bitstream error (IDecError) after output buffer
+// allocation immediately restores a flipped external buffer (even before
+// WebPIDelete) for lossy/lossless streams and WebPIAppend/WebPIUpdate.
+TEST(AdvancedApi, IncrementalFlipRestoresExternalBufferOnError) {
+  constexpr int kWidth = 65;
+  constexpr int kSmallHeight = 32;
+  constexpr int kTallHeight = 64;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> small_webp =
+        EncodeOpaqueTestWebP(kWidth, kSmallHeight, lossless);
+    const std::vector<uint8_t> truncated_webp =
+        MakeTruncatedChunkWebP(small_webp, /*cut_bytes=*/32);
+    const std::vector<uint8_t> tall_webp =
+        EncodeOpaqueTestWebP(kWidth, kTallHeight, lossless);
+
+    for (bool use_update : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "lossless=" << lossless << " use_update=" << use_update);
+      ExternalFlipConfig ext;
+      ASSERT_TRUE(ext.Init(kWidth, kTallHeight, MODE_RGBA));
+
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &ext.config);
+      ASSERT_NE(idec, nullptr);
+      ASSERT_NO_FATAL_FAILURE(
+          FeedTruncatedToError(idec, truncated_webp, use_update));
+
+      // Buffer must already be restored on error (before WebPIDelete).
+      ext.ExpectRestored();
+      WebPIDelete(idec);
+      ExpectConfigReuseWithTallerImage(&ext, tall_webp);
+    }
+  }
+}
+
+// Verifies that a failure in DecodePartition0() after WebPAllocateDecBuffer()
+// (here via a failing IO setup hook in VP8EnterCritical(), before entering
+// STATE_VP8_DATA) restores the flipped external buffer.
+TEST(AdvancedApi, IncrementalFlipRestoresExternalBufferOnSetupError) {
+  constexpr int kWidth = 64;
+  constexpr int kSmallHeight = 32;
+  constexpr int kTallHeight = 64;
+
+  const std::vector<uint8_t> small_webp =
+      EncodeOpaqueTestWebP(kWidth, kSmallHeight, /*lossless=*/false);
+  const std::vector<uint8_t> tall_webp =
+      EncodeOpaqueTestWebP(kWidth, kTallHeight, /*lossless=*/false);
+
+  ExternalFlipConfig ext;
+  ASSERT_TRUE(ext.Init(kWidth, kTallHeight, MODE_RGBA));
+
+  TestOpaque opaque;
+  opaque.test_counter = -2;
+  opaque.memory = nullptr;
+
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &ext.config);
+  ASSERT_NE(idec, nullptr);
+  ASSERT_EQ(1, WebPISetIOHooks(idec, block_put, block_failing_setup,
+                               block_teardown, &opaque));
+
+  EXPECT_EQ(WebPIAppend(idec, small_webp.data(), small_webp.size()),
+            VP8_STATUS_INVALID_PARAM);
+  ext.ExpectRestored();
+  WebPIDelete(idec);
+  ExpectConfigReuseWithTallerImage(&ext, tall_webp);
+}
+
+// Verifies external buffer restoration on both cancel and bitstream error when
+// multithreaded VP8 decoding is active (width >= MIN_WIDTH_FOR_THREADS (512)
+// selects mt_method == 2), ensuring worker threads are synchronized before the
+// buffer is unflipped.
+TEST(AdvancedApi, IncrementalFlipRestoresExternalBufferMultithreaded) {
+  constexpr int kWidth = 512;
+  constexpr int kSmallHeight = 32;
+  constexpr int kTallHeight = 64;
+
+  const std::vector<uint8_t> small_webp =
+      EncodeOpaqueTestWebP(kWidth, kSmallHeight, /*lossless=*/false);
+  const std::vector<uint8_t> truncated_webp =
+      MakeTruncatedChunkWebP(small_webp, /*cut_bytes=*/64);
+  const std::vector<uint8_t> tall_webp =
+      EncodeOpaqueTestWebP(kWidth, kTallHeight, /*lossless=*/false);
+
+  for (bool trigger_error : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "trigger_error=" << trigger_error);
+    ExternalFlipConfig ext;
+    ASSERT_TRUE(ext.Init(kWidth, kTallHeight, MODE_RGBA, /*use_threads=*/true));
+
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &ext.config);
+    ASSERT_NE(idec, nullptr);
+
+    if (!trigger_error) {
+      ASSERT_NO_FATAL_FAILURE(FeedUntilOutputAllocated(
+          idec, small_webp, /*step=*/256, /*use_update=*/false));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(
+          FeedTruncatedToError(idec, truncated_webp, /*use_update=*/false));
+      ext.ExpectRestored();
+    }
+    WebPIDelete(idec);
+    ExpectConfigReuseWithTallerImage(&ext, tall_webp);
+  }
+}
+
+// Verifies that when WebPAllocateDecBuffer() rejects an undersized external
+// buffer (before flipping it), neither IDecError() nor WebPIDelete() flips the
+// caller's buffer.
+TEST(AdvancedApi, IncrementalFlipAllocFailureDoesNotFlipExternalBuffer) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+  const std::vector<uint8_t> webp =
+      EncodeOpaqueTestWebP(kWidth, kHeight, /*lossless=*/false);
+
+  // Allocate only 4 rows so WebPAllocateDecBuffer() fails validation.
+  ExternalFlipConfig ext;
+  ASSERT_TRUE(ext.Init(kWidth, /*height=*/4, MODE_RGBA));
+
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &ext.config);
+  ASSERT_NE(idec, nullptr);
+  EXPECT_EQ(WebPIAppend(idec, webp.data(), webp.size()),
+            VP8_STATUS_INVALID_PARAM);
+  ext.ExpectRestored();
+  WebPIDelete(idec);
+  ext.ExpectRestored();
+  WebPFreeDecBuffer(&ext.config.output);
+}

@@ -257,6 +257,190 @@ FUZZ_TEST(AdvancedApi, AdvancedApiTest)
                  /*incremental=*/fuzztest::Arbitrary<bool>(),
                  fuzz_utils::ArbitraryValidWebPDecoderOptions());
 
+namespace {
+
+// Runs one incremental decode pass up to 'feed_limit' bytes via WebPIUpdate()
+// or WebPIAppend(), exercises the output query getters, and verifies that the
+// external output buffer descriptor is restored on completion, error, or
+// cancel.
+VP8StatusCode RunIncrementalWithExternalBuffer(
+    const uint8_t* data, size_t feed_limit, bool use_update, uint8_t step_seed,
+    WebPDecoderConfig* config, const ExternalDecBuffer& ext_buf) {
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, config);
+  if (idec == nullptr) return VP8_STATUS_OUT_OF_MEMORY;
+
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  size_t step = 1 + (step_seed % 64);
+  if (use_update) {
+    size_t avail = std::min(step, feed_limit);
+    while (true) {
+      status = WebPIUpdate(idec, data, avail);
+      if (status != VP8_STATUS_SUSPENDED || avail == feed_limit) break;
+      avail = std::min(avail * 2, feed_limit);
+    }
+  } else {
+    size_t pos = 0;
+    while (status == VP8_STATUS_SUSPENDED) {
+      const size_t chunk = std::min(step, feed_limit - pos);
+      status = WebPIAppend(idec, data + pos, chunk);
+      pos += chunk;
+      if (pos == feed_limit || chunk == 0) break;
+      step *= 2;
+    }
+  }
+
+  // Fuzz the output getters across all states; status cannot be asserted
+  // VP8_STATUS_OK here because this fuzzer intentionally tests corrupt inputs,
+  // early cancellation (VP8_STATUS_SUSPENDED), and undersized buffers
+  // (VP8_STATUS_INVALID_PARAM). Still verify the getter contracts on terminal
+  // success and bitstream-error states.
+  int left, top, width, height, last_y, stride, uv_stride, a_stride;
+  uint8_t *u, *v, *a;
+  const WebPDecBuffer* const area =
+      WebPIDecodedArea(idec, &left, &top, &width, &height);
+  const uint8_t* const rgb =
+      WebPIDecGetRGB(idec, &last_y, &width, &height, &stride);
+  const uint8_t* const y =
+      WebPIDecGetYUVA(idec, &last_y, &u, &v, &a, &width, &height, &stride,
+                      &uv_stride, &a_stride);
+  if (status == VP8_STATUS_OK) {
+    EXPECT_NE(area, nullptr);
+    EXPECT_EQ(WebPIsRGBMode(config->output.colorspace), rgb != nullptr);
+    EXPECT_EQ(!WebPIsRGBMode(config->output.colorspace), y != nullptr);
+  } else if (status == VP8_STATUS_BITSTREAM_ERROR) {
+    EXPECT_EQ(area, nullptr);
+    EXPECT_EQ(rgb, nullptr);
+    EXPECT_EQ(y, nullptr);
+  }
+
+  // On completion or bitstream error, IDecError()/FinishDecoding() must have
+  // already restored the external buffer even before WebPIDelete().
+  if (status == VP8_STATUS_OK || status == VP8_STATUS_BITSTREAM_ERROR) {
+    EXPECT_TRUE(ext_buf.DescriptorMatches(config->output));
+  }
+  WebPIDelete(idec);
+  WebPFreeDecBuffer(&config->output);
+  EXPECT_NE(status, VP8_STATUS_NOT_ENOUGH_DATA);
+  EXPECT_NE(status, VP8_STATUS_USER_ABORT);
+  EXPECT_TRUE(ext_buf.DescriptorMatches(config->output));
+  return status;
+}
+
+// Fuzzes incremental decoding into caller-owned external memory
+// (is_external_memory = 1 or 2) with flip, cropping/scaling, padded strides,
+// optional early cancellation while suspended, and subsequent WebPDecoderConfig
+// reuse at full image height, cross-checking successful outputs against
+// one-shot WebPDecode().
+void IncrementalExternalMemoryTest(
+    std::string_view blob, uint8_t factor_u8, uint8_t cancel_u8, int colorspace,
+    int external_memory_mode, bool use_update, uint8_t extra_stride,
+    const fuzz_utils::WebPDecoderOptionsCpp& decoder_options) {
+  WebPDecoderConfig config;
+  if (!WebPInitDecoderConfig(&config)) return;
+  const uint8_t* const data = reinterpret_cast<const uint8_t*>(blob.data());
+  const size_t size = blob.size();
+  if (WebPGetFeatures(data, size, &config.input) != VP8_STATUS_OK) return;
+  if (config.input.width <= 0 || config.input.height <= 0) return;
+
+  const uint8_t step_seed = fuzz_utils::FuzzHash(data, size);
+  const float factor = factor_u8 / 255.f;
+  std::memcpy(&config.options, &decoder_options, sizeof(decoder_options));
+
+  int out_w = config.input.width;
+  int out_h = config.input.height;
+  if (config.options.use_cropping) {
+    config.options.crop_width =
+        std::max(1, static_cast<int>(config.input.width * (1.f - factor)));
+    config.options.crop_height =
+        std::max(1, static_cast<int>(config.input.height * (1.f - factor)));
+    config.options.crop_left =
+        decoder_options.crop_left %
+        (config.input.width - config.options.crop_width + 1);
+    config.options.crop_top =
+        decoder_options.crop_top %
+        (config.input.height - config.options.crop_height + 1);
+    out_w = config.options.crop_width;
+    out_h = config.options.crop_height;
+  }
+  if (config.options.use_scaling) {
+    config.options.scaled_width =
+        std::max(1, static_cast<int>(out_w * factor * 2.f));
+    config.options.scaled_height =
+        std::max(1, static_cast<int>(out_h * factor * 2.f));
+    out_w = config.options.scaled_width;
+    out_h = config.options.scaled_height;
+  }
+
+  const int buf_w = std::max(config.input.width, out_w);
+  const int buf_h = std::max(config.input.height, out_h);
+  const uint64_t px_limit = config.options.use_scaling
+                                ? (fuzz_utils::kFuzzPxLimit / 2)
+                                : fuzz_utils::kFuzzPxLimit;
+  if (static_cast<uint64_t>(buf_w) * buf_h > px_limit) return;
+
+  const WEBP_CSP_MODE mode = static_cast<WEBP_CSP_MODE>(colorspace);
+  // Occasionally allocate a 1-row buffer to exercise allocation failure paths.
+  const bool undersized = (extra_stride == 32 && buf_h > 1);
+  const int alloc_h = undersized ? 1 : buf_h;
+  ExternalDecBuffer ext_buf;
+  const StridePadding pad{/*y_or_rgba=*/extra_stride & 31,
+                          /*u=*/(extra_stride >> 1) & 15,
+                          /*v=*/(extra_stride >> 2) & 15,
+                          /*a=*/(extra_stride >> 3) & 31};
+  if (!ext_buf.Init(buf_w, alloc_h, mode, &config.output, external_memory_mode,
+                    pad)) {
+    return;
+  }
+
+  // Pass 1: incremental decode with fuzzed options (including flip, crop,
+  // scale) and optional early cancellation while suspended.
+  const size_t feed_limit =
+      (cancel_u8 < 128) ? std::max<size_t>(1, (size * cancel_u8) / 128) : size;
+  (void)RunIncrementalWithExternalBuffer(data, feed_limit, use_update,
+                                         step_seed, &config, ext_buf);
+
+  // Pass 2: reuse the same config and external buffer at full image height
+  // (taller whenever Pass 1 cropped or downscaled) with the other feed mode.
+  config.options.use_cropping = 0;
+  config.options.use_scaling = 0;
+  const VP8StatusCode status2 = RunIncrementalWithExternalBuffer(
+      data, size, !use_update, step_seed, &config, ext_buf);
+
+  if (status2 == VP8_STATUS_OK) {
+    WebPDecoderConfig ref_config;
+    if (WebPInitDecoderConfig(&ref_config)) {
+      ref_config.options = config.options;
+      ref_config.output.colorspace = mode;
+      const VP8StatusCode ref_status = WebPDecode(data, size, &ref_config);
+      if (ref_status == VP8_STATUS_OK) {
+        EXPECT_TRUE(
+            fuzz_utils::CompareDecBuffers(config.output, ref_config.output));
+      }
+      WebPFreeDecBuffer(&ref_config.output);
+    }
+  }
+}
+
+}  // namespace
+
+FUZZ_TEST(AdvancedApi, IncrementalExternalMemoryTest)
+    .WithDomains(fuzz_utils::ArbitraryImageWithSeeds(
+                     fuzz_utils::FuzzSeedFormat::kWebPOnly),
+                 /*factor_u8=*/fuzztest::Arbitrary<uint8_t>(),
+                 /*cancel_u8=*/fuzztest::Arbitrary<uint8_t>(),
+#if defined(WEBP_REDUCE_CSP)
+                 fuzztest::ElementOf<int>({static_cast<int>(MODE_RGBA),
+                                           static_cast<int>(MODE_BGRA),
+                                           static_cast<int>(MODE_rgbA),
+                                           static_cast<int>(MODE_bgrA)}),
+#else
+                 fuzztest::InRange<int>(0, static_cast<int>(MODE_LAST) - 1),
+#endif
+                 /*external_memory_mode=*/fuzztest::InRange<int>(1, 2),
+                 /*use_update=*/fuzztest::Arbitrary<bool>(),
+                 /*extra_stride=*/fuzztest::InRange<uint8_t>(0, 32),
+                 fuzz_utils::ArbitraryValidWebPDecoderOptions());
+
 #if !defined(WEBP_REDUCE_SIZE)
 
 namespace {
