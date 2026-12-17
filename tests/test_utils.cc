@@ -46,9 +46,6 @@ int WebPIsRGB4444Mode(WEBP_CSP_MODE mode) {
   return (mode == MODE_RGBA_4444 || mode == MODE_rgbA_4444);
 }
 
-const int kModeBpp[] =  // taken from dec/buffer.c
-    {3, 4, 3, 4, 4, 2, 2, 4, 4, 4, 2, 1, 1};
-
 const char* const kModeNames[] = {
     "MODE_RGB",       "MODE_RGBA",    "MODE_BGR",  "MODE_BGRA", "MODE_ARGB",
     "MODE_RGBA_4444", "MODE_RGB_565", "MODE_rgbA", "MODE_bgrA", "MODE_Argb",
@@ -489,20 +486,6 @@ int GetMaxAbsDiff(const WebPDecoderConfig* const config,
     ++count;
   }
   return max_error;
-}
-
-bool ComparePlane(const uint8_t* src1, const uint8_t* src2, int stride1,
-                  int stride2, int length, int height) {
-  CHECK_GE(stride1, length);
-  CHECK_GE(stride2, length);
-
-  for (int y = 0; y < height; y++) {
-    if (memcmp(src1 + y * stride1, src2 + y * stride2, length)) {
-      LOG(ERROR) << "Error at line " << y << "/" << height;
-      return false;
-    }
-  }
-  return true;
 }
 
 bool CompareARGBPlane(const uint32_t* src1, const uint32_t* src2, int stride1,

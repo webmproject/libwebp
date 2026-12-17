@@ -53,32 +53,8 @@ void ComparePlainCAndSSE2(const uint8_t* data, size_t data_size,
   // Decode without using SSE2 optimization
   EXPECT_EQ(WebPDecode(data, data_size, &config2), VP8_STATUS_OK);
 
-  EXPECT_EQ(config.output.height, config2.output.height);
-  EXPECT_EQ(config.output.width, config2.output.width);
-
-  const WEBP_CSP_MODE mode = config.output.colorspace;
-  if (!WebPIsRGBMode(mode)) {
-    const WebPYUVABuffer yuv1 = config.output.u.YUVA;
-    const WebPYUVABuffer yuv2 = config2.output.u.YUVA;
-
-    EXPECT_TRUE(ComparePlane(yuv1.y, yuv2.y, yuv1.y_stride, yuv2.y_stride,
-                             config.output.width, config.output.height));
-
-    const int uv_w = (config.output.width + 1) / 2;
-    const int uv_h = (config.output.height + 1) / 2;
-    EXPECT_TRUE(
-        ComparePlane(yuv1.u, yuv2.u, yuv1.u_stride, yuv2.u_stride, uv_w, uv_h));
-    EXPECT_TRUE(
-        ComparePlane(yuv1.v, yuv2.v, yuv1.v_stride, yuv2.v_stride, uv_w, uv_h));
-  } else {
-    const WebPRGBABuffer rgba1 = config.output.u.RGBA;
-    const WebPRGBABuffer rgba2 = config2.output.u.RGBA;
-    const int length = config.output.width * kModeBpp[mode];
-
-    EXPECT_TRUE(ComparePlane(rgba1.rgba, rgba2.rgba, rgba1.stride, rgba2.stride,
-                             length, config.output.height))
-        << " mode: " << mode;
-  }
+  EXPECT_TRUE(CompareDecBuffers(config.output, config2.output))
+      << " mode: " << config.output.colorspace;
 
   WebPFreeDecBuffer(&config.output);
   WebPFreeDecBuffer(&config2.output);

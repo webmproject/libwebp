@@ -36,6 +36,7 @@
 #include "fuzztest/fuzztest.h"  // IWYU pragma: export
 #include "gtest/gtest.h"        // IWYU pragma: export
 #include "src/dsp/cpu.h"
+#include "tests/dec_buffer_utils.h"  // IWYU pragma: export
 #include "webp/decode.h"
 #include "webp/demux.h"
 #include "webp/encode.h"
@@ -524,8 +525,8 @@ inline auto ArbitraryImageWithSeeds(FuzzSeedFormat format) {
 // fuzzer.
 bool IsImageTooBig(const uint8_t* data, size_t size);
 
-// Compares two decoded buffers byte-for-byte.
-bool CompareDecBuffers(const WebPDecBuffer& a, const WebPDecBuffer& b);
+// Compares two decoded buffers across active pixel rows.
+using ::CompareDecBuffers;
 
 // Crops or scales `pic` according to `crop_or_scale_params`, encodes it into
 // `memory_writer` using `config` and `optimization_index`, and verifies that

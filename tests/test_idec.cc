@@ -32,6 +32,7 @@
 #include "src/webp/decode.h"
 #include "src/webp/encode.h"
 #include "src/webp/types.h"
+#include "tests/dec_buffer_utils.h"
 #include "tests/file_utils.h"
 #include "tests/test_utils.h"
 
@@ -368,19 +369,11 @@ TEST_P(TestSlowOutput, TestSlowOutputDecode) {
               CHECK_LE(last_y, ref.height);
             } else {
               CHECK_EQ(last_y, ref.height);
-              const WebPRGBABuffer& out_buf = slow_buf.u.RGBA;
-              const WebPRGBABuffer& ref_buf = ref.u.RGBA;
               CHECK_EQ(ptr, slow_buf.u.RGBA.rgba);
               CHECK_EQ(w, ref.width);
               CHECK_EQ(h, ref.height);
               CHECK_EQ(stride, slow_buf.u.RGBA.stride);
-              for (int y = 0; y < ref.height; ++y) {
-                CHECK(!memcmp(out_buf.rgba + y * out_buf.stride,
-                              ref_buf.rgba + y * ref_buf.stride,
-                              ref.width * kModeBpp[mode]))
-                    << "Incremental decoding error at line " << y << " / "
-                    << ref.height;
-              }
+              CHECK(CompareDecBuffers(slow_buf, ref));
             }
             CHECK_EQ(ptr, slow_buf.u.RGBA.rgba);
           }
@@ -393,14 +386,7 @@ TEST_P(TestSlowOutput, TestSlowOutputDecode) {
     config.output.is_external_memory = 2;
     CHECK_EQ(WebPDecode(data, webp.size(), &config), VP8_STATUS_OK);
     if (WebPIsRGBMode(mode)) {
-      const WebPRGBABuffer& out_buf = slow_buf.u.RGBA;
-      const WebPRGBABuffer& ref_buf = ref.u.RGBA;
-      for (int y = 0; y < ref.height; ++y) {
-        CHECK(!memcmp(out_buf.rgba + y * out_buf.stride,
-                      ref_buf.rgba + y * ref_buf.stride,
-                      ref.width * kModeBpp[mode]))
-            << "Decoding error at line " << y;
-      }
+      CHECK(CompareDecBuffers(slow_buf, ref));
     }
     WebPFreeDecBuffer(&config.output);
     WebPFreeDecBuffer(&ref);
@@ -522,11 +508,7 @@ TEST(IDecTest, Buganizer579214225) {
     EXPECT_EQ(WebPIAppend(idec, kRawVp8l, 48), VP8_STATUS_SUSPENDED);
     EXPECT_EQ(WebPIAppend(idec, kRawVp8l + 48, sizeof(kRawVp8l) - 48),
               VP8_STATUS_OK);
-    ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
-    EXPECT_EQ(
-        std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
-                    config.output.u.RGBA.size),
-        0);
+    EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
     WebPIDelete(idec);
     WebPFreeDecBuffer(&config.output);
   }
@@ -546,11 +528,7 @@ TEST(IDecTest, Buganizer579214225) {
       if (status != VP8_STATUS_SUSPENDED) break;
     }
     EXPECT_EQ(status, VP8_STATUS_OK);
-    ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
-    EXPECT_EQ(
-        std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
-                    config.output.u.RGBA.size),
-        0);
+    EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
     WebPIDelete(idec);
     WebPFreeDecBuffer(&config.output);
   }
@@ -622,11 +600,7 @@ TEST(IDecTest, IncrementalPrefetchedPartition0) {
     }
     EXPECT_EQ(status, VP8_STATUS_OK);
     if (status == VP8_STATUS_OK) {
-      ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
-      EXPECT_EQ(
-          std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
-                      config.output.u.RGBA.size),
-          0);
+      EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
     }
     WebPIDelete(idec);
     WebPFreeDecBuffer(&config.output);
@@ -686,11 +660,7 @@ TEST(IDecTest, LosslessIncrementalBackwardRefCrossesSyncRow) {
     status = WebPIAppend(idec, encoded + i, 1);
   }
   ASSERT_EQ(status, VP8_STATUS_OK);
-  ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
-  EXPECT_EQ(
-      std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
-                  config.output.u.RGBA.size),
-      0);
+  EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
 
   WebPIDelete(idec);
   WebPFreeDecBuffer(&config.output);
@@ -814,11 +784,7 @@ TEST(IDecTest, LosslessReadHuffmanCodeLengthsEos) {
                            : WebPIAppend(idec, kValidWebp + kPrefixSize,
                                          sizeof(kValidWebp) - kPrefixSize),
                 VP8_STATUS_OK);
-      ASSERT_EQ(config.output.u.RGBA.size, ref_config.output.u.RGBA.size);
-      EXPECT_EQ(
-          std::memcmp(config.output.u.RGBA.rgba, ref_config.output.u.RGBA.rgba,
-                      config.output.u.RGBA.size),
-          0);
+      EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
       WebPIDelete(idec);
       WebPFreeDecBuffer(&config.output);
     }
@@ -842,42 +808,11 @@ TEST(IDecTest, LosslessReadHuffmanCodeLengthsEos) {
   }
 }
 
-namespace {
-
-bool CompareDecBuffers(const WebPDecBuffer& a, const WebPDecBuffer& b) {
-  if (a.colorspace != b.colorspace || a.width != b.width ||
-      a.height != b.height) {
-    return false;
-  }
-  if (WebPIsRGBMode(a.colorspace)) {
-    return a.u.RGBA.size == b.u.RGBA.size &&
-           std::memcmp(a.u.RGBA.rgba, b.u.RGBA.rgba, a.u.RGBA.size) == 0;
-  }
-  if (a.u.YUVA.y_size != b.u.YUVA.y_size ||
-      a.u.YUVA.u_size != b.u.YUVA.u_size ||
-      a.u.YUVA.v_size != b.u.YUVA.v_size ||
-      std::memcmp(a.u.YUVA.y, b.u.YUVA.y, a.u.YUVA.y_size) != 0 ||
-      std::memcmp(a.u.YUVA.u, b.u.YUVA.u, a.u.YUVA.u_size) != 0 ||
-      std::memcmp(a.u.YUVA.v, b.u.YUVA.v, a.u.YUVA.v_size) != 0) {
-    return false;
-  }
-  if (a.u.YUVA.a != nullptr || b.u.YUVA.a != nullptr) {
-    return a.u.YUVA.a != nullptr && b.u.YUVA.a != nullptr &&
-           a.u.YUVA.a_size == b.u.YUVA.a_size &&
-           std::memcmp(a.u.YUVA.a, b.u.YUVA.a, a.u.YUVA.a_size) == 0;
-  }
-  return true;
-}
-
-}  // namespace
-
 TEST(AdvancedApi, IncrementalExternalYUVABufferReplacementWithScaling) {
   constexpr int kWidth = 256;
   constexpr int kHeight = 256;
   constexpr int kOutWidth = 128;
   constexpr int kOutHeight = 128;
-  constexpr int kUVWidth = (kOutWidth + 1) / 2;
-  constexpr int kUVHeight = (kOutHeight + 1) / 2;
 
   // Build a deterministic RGBA image with non-trivial alpha.
   std::vector<uint8_t> rgba(kWidth * kHeight * 4);
@@ -905,55 +840,28 @@ TEST(AdvancedApi, IncrementalExternalYUVABufferReplacementWithScaling) {
   config.options.use_scaling = 1;
   config.options.scaled_width = kOutWidth;
   config.options.scaled_height = kOutHeight;
-  config.output.colorspace = MODE_YUVA;
-  config.output.is_external_memory = 1;
 
   // A uses tight strides.
-  constexpr int kAYStride = kOutWidth;
-  constexpr int kAUVStride = kUVWidth;
-  constexpr int kAAStride = kOutWidth;
-
-  std::vector<uint8_t> ay(kAYStride * kOutHeight, 0x11);
-  std::vector<uint8_t> au(kAUVStride * kUVHeight, 0x22);
-  std::vector<uint8_t> av(kAUVStride * kUVHeight, 0x33);
-  std::vector<uint8_t> aa(kAAStride * kOutHeight, 0x44);
+  ExternalDecBuffer buf_a;
+  ASSERT_TRUE(buf_a.Init(kOutWidth, kOutHeight, MODE_YUVA));
+  std::fill(buf_a.y.begin(), buf_a.y.end(), 0x11);
+  std::fill(buf_a.u.begin(), buf_a.u.end(), 0x22);
+  std::fill(buf_a.v.begin(), buf_a.v.end(), 0x33);
+  std::fill(buf_a.a.begin(), buf_a.a.end(), 0x44);
 
   // B deliberately uses different, padded strides. Pointer and stride changes
   // are both permitted for external buffers between incremental decode calls.
-  constexpr int kBYStride = kOutWidth + 7;
-  constexpr int kBUStride = kUVWidth + 5;
-  constexpr int kBVStride = kUVWidth + 9;
-  constexpr int kBAStride = kOutWidth + 11;
+  ExternalDecBuffer buf_b;
+  ASSERT_TRUE(
+      buf_b.Init(kOutWidth, kOutHeight, MODE_YUVA, /*out=*/nullptr,
+                 /*external_memory_mode=*/1,
+                 StridePadding{/*y_or_rgba=*/7, /*u=*/5, /*v=*/9, /*a=*/11}));
+  std::fill(buf_b.y.begin(), buf_b.y.end(), 0xa1);
+  std::fill(buf_b.u.begin(), buf_b.u.end(), 0xa2);
+  std::fill(buf_b.v.begin(), buf_b.v.end(), 0xa3);
+  std::fill(buf_b.a.begin(), buf_b.a.end(), 0xa4);
 
-  std::vector<uint8_t> by(kBYStride * kOutHeight, 0xa1);
-  std::vector<uint8_t> bu(kBUStride * kUVHeight, 0xa2);
-  std::vector<uint8_t> bv(kBVStride * kUVHeight, 0xa3);
-  std::vector<uint8_t> ba(kBAStride * kOutHeight, 0xa4);
-
-  const auto bind = [&config](std::vector<uint8_t>& y, int y_stride,
-                              std::vector<uint8_t>& u, int u_stride,
-                              std::vector<uint8_t>& v, int v_stride,
-                              std::vector<uint8_t>& a, int a_stride) {
-    WebPYUVABuffer* const out = &config.output.u.YUVA;
-
-    out->y = y.data();
-    out->y_stride = y_stride;
-    out->y_size = y.size();
-
-    out->u = u.data();
-    out->u_stride = u_stride;
-    out->u_size = u.size();
-
-    out->v = v.data();
-    out->v_stride = v_stride;
-    out->v_size = v.size();
-
-    out->a = a.data();
-    out->a_stride = a_stride;
-    out->a_size = a.size();
-  };
-
-  bind(ay, kAYStride, au, kAUVStride, av, kAUVStride, aa, kAAStride);
+  buf_a.Bind(&config.output);
   ASSERT_TRUE(WebPValidateDecoderConfig(&config));
 
   WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
@@ -989,12 +897,12 @@ TEST(AdvancedApi, IncrementalExternalYUVABufferReplacementWithScaling) {
       // Wait until rescaled output has actually started, so the rescalers
       // already contain their initially configured destinations.
       if (y != nullptr && last_y > 0) {
-        ay_at_switch = ay;
-        au_at_switch = au;
-        av_at_switch = av;
-        aa_at_switch = aa;
+        ay_at_switch = buf_a.y;
+        au_at_switch = buf_a.u;
+        av_at_switch = buf_a.v;
+        aa_at_switch = buf_a.a;
 
-        bind(by, kBYStride, bu, kBUStride, bv, kBVStride, ba, kBAStride);
+        buf_b.Bind(&config.output);
         switched = true;
       }
     }
@@ -1006,16 +914,16 @@ TEST(AdvancedApi, IncrementalExternalYUVABufferReplacementWithScaling) {
   if (switched) {
     // Once config.output points at B, no later decoder output may be written
     // through the stale destinations originally captured from A.
-    EXPECT_EQ(ay, ay_at_switch);
-    EXPECT_EQ(au, au_at_switch);
-    EXPECT_EQ(av, av_at_switch);
-    EXPECT_EQ(aa, aa_at_switch);
+    EXPECT_EQ(buf_a.y, ay_at_switch);
+    EXPECT_EQ(buf_a.u, au_at_switch);
+    EXPECT_EQ(buf_a.v, av_at_switch);
+    EXPECT_EQ(buf_a.a, aa_at_switch);
 
     // Confirm that decoding actually continued into the replacement buffer.
-    EXPECT_TRUE(
-        std::any_of(by.begin(), by.end(), [](uint8_t v) { return v != 0xa1; }));
-    EXPECT_TRUE(
-        std::any_of(ba.begin(), ba.end(), [](uint8_t v) { return v != 0xa4; }));
+    EXPECT_TRUE(std::any_of(buf_b.y.begin(), buf_b.y.end(),
+                            [](uint8_t v) { return v != 0xa1; }));
+    EXPECT_TRUE(std::any_of(buf_b.a.begin(), buf_b.a.end(),
+                            [](uint8_t v) { return v != 0xa4; }));
   }
 
   WebPIDelete(idec);
@@ -1072,14 +980,7 @@ TEST(AdvancedApi, IncrementalCropStopsAtCropBottom) {
 
   ASSERT_EQ(config.output.width, kWidth);
   ASSERT_EQ(config.output.height, kCropHeight);
-  for (int y = 0; y < kCropHeight; ++y) {
-    EXPECT_EQ(
-        std::memcmp(
-            config.output.u.RGBA.rgba + y * config.output.u.RGBA.stride,
-            ref_config.output.u.RGBA.rgba + y * ref_config.output.u.RGBA.stride,
-            kWidth * 4),
-        0);
-  }
+  EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
 
   WebPIDelete(idec);
   WebPFreeDecBuffer(&config.output);

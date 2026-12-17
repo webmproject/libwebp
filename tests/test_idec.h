@@ -24,18 +24,9 @@
 #include "absl/random/random.h"
 #include "gtest/gtest.h"
 #include "src/webp/decode.h"
+#include "tests/dec_buffer_utils.h"
 #include "tests/file_utils.h"
 #include "tests/test_utils.h"
-
-inline bool MemCmp(const uint8_t* src1, const uint8_t* src2, int stride1,
-                   int stride2, int width, int height) {
-  for (int y = 0; y < height; y++) {
-    if (memcmp(src1 + y * stride1, src2 + y * stride2, width)) {
-      return false;
-    }
-  }
-  return true;
-}
 
 inline void TestImgBitStream(WEBP_CSP_MODE mode, const uint8_t* src1,
                              const uint8_t* src2, const uint8_t* u1,
@@ -56,7 +47,8 @@ inline void TestImgBitStream(WEBP_CSP_MODE mode, const uint8_t* src1,
     src2 = src2 + (height2 - 1) * stride2;
     stride2 = -stride2;
   }
-  EXPECT_TRUE(MemCmp(src1, src2, stride1, stride2, bytes_to_match, height1))
+  EXPECT_TRUE(
+      ComparePlane(src1, src2, stride1, stride2, bytes_to_match, height1))
       << "Y or RGB(A)-plane is different";
 
   EXPECT_GE(stride1, bytes_to_match);
@@ -76,9 +68,9 @@ inline void TestImgBitStream(WEBP_CSP_MODE mode, const uint8_t* src1,
     ASSERT_TRUE(v2 != nullptr);
     EXPECT_GE(uv_stride1, uv_w);
     EXPECT_GE(abs(uv_stride2), uv_w);
-    EXPECT_TRUE(MemCmp(u1, u2, uv_stride1, uv_stride2, uv_w, uv_h))
+    EXPECT_TRUE(ComparePlane(u1, u2, uv_stride1, uv_stride2, uv_w, uv_h))
         << "U-plane is different";
-    EXPECT_TRUE(MemCmp(v1, v2, uv_stride1, uv_stride2, uv_w, uv_h))
+    EXPECT_TRUE(ComparePlane(v1, v2, uv_stride1, uv_stride2, uv_w, uv_h))
         << "V-plane is different";
     if (mode == MODE_YUVA) {
       CHECK(a1 != nullptr);
@@ -89,7 +81,7 @@ inline void TestImgBitStream(WEBP_CSP_MODE mode, const uint8_t* src1,
 
       EXPECT_GE(a_stride1, width1);
       EXPECT_GE(abs(a_stride2), width2);
-      EXPECT_TRUE(MemCmp(a1, a2, a_stride1, a_stride2, width1, height1))
+      EXPECT_TRUE(ComparePlane(a1, a2, a_stride1, a_stride2, width1, height1))
           << "A-plane is different";
     }
   }
@@ -239,23 +231,7 @@ inline void RunVolatileOutputTest(const std::string& filename) {
       }
       CHECK_EQ(st, VP8_STATUS_OK) << "File:" << filename;
       WebPIDelete(idec);
-      if (WebPIsRGBMode(mode)) {
-        WebPRGBABuffer& buf = buffer.u.RGBA;
-        WebPRGBABuffer& ref = ref_config.output.u.RGBA;
-        CHECK(ComparePlane(buf.rgba, ref.rgba, buf.stride, ref.stride, w * bpp,
-                           h));
-      } else {
-        WebPYUVABuffer& buf = buffer.u.YUVA;
-        WebPYUVABuffer& ref = ref_config.output.u.YUVA;
-        CHECK(ComparePlane(buf.y, ref.y, buf.y_stride, ref.y_stride, w, h));
-        CHECK(
-            ComparePlane(buf.u, ref.u, buf.u_stride, ref.u_stride, uv_w, uv_h));
-        CHECK(
-            ComparePlane(buf.v, ref.v, buf.v_stride, ref.v_stride, uv_w, uv_h));
-        if (mode == MODE_YUVA) {
-          CHECK(ComparePlane(buf.a, ref.a, buf.a_stride, ref.a_stride, w, h));
-        }
-      }
+      CHECK(CompareDecBuffers(buffer, ref_config.output));
     }
     if (WebPIsRGBMode(mode)) {
       delete[] buffer.u.RGBA.rgba;

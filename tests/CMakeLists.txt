@@ -198,7 +198,7 @@ target_compile_definitions(
 target_link_libraries(
   file_utils PUBLIC imagedec imageenc webp webpdsp absl::check absl::strings)
 
-add_library(test_utils STATIC test_utils.cc test_utils.h)
+add_library(test_utils STATIC test_utils.cc test_utils.h dec_buffer_utils.h)
 target_include_directories(
   test_utils PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
                     ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/src)

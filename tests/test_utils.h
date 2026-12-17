@@ -25,6 +25,7 @@
 #include "absl/strings/string_view.h"
 #include "src/dsp/cpu.h"
 #include "src/webp/decode.h"
+#include "tests/dec_buffer_utils.h"  // IWYU pragma: export
 
 struct WebPPicture;
 struct WebPDecBuffer;
@@ -60,7 +61,6 @@ extern "C" VP8CPUInfo VP8GetCPUInfo;
 
 int WebPIsRGB4444Mode(WEBP_CSP_MODE mode);
 
-extern const int kModeBpp[];            // bytes-per-pixel for WEBP_CSP_MODE
 extern const char* const kModeNames[];  // readable names for each WEBP_CSP_MODE
 
 // Replicates 'upper_bits' bits to the '8-upper_bits' lower ones.
@@ -92,10 +92,6 @@ int GetMaxAbsDiff(const WebPDecoderConfig* config, const WebPDecBuffer* ref,
                   bool include_boundary,
                   int snap_unit,  // 0 or 1
                   bool dump);
-
-// Compares two planes byte-by-byte. Return true if they are the same.
-bool ComparePlane(const uint8_t* src1, const uint8_t* src2, int stride1,
-                  int stride2, int length, int height);
 
 // Perform exact comparison of two ARGB[] planes, channel by channel.
 // If 'exact' is false, the comparison will omit over fully transparent pixels.

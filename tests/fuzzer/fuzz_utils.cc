@@ -241,31 +241,6 @@ bool IsImageTooBig(const uint8_t* data, size_t size) {
   return false;
 }
 
-bool CompareDecBuffers(const WebPDecBuffer& a, const WebPDecBuffer& b) {
-  if (a.colorspace != b.colorspace || a.width != b.width ||
-      a.height != b.height) {
-    return false;
-  }
-  if (WebPIsRGBMode(a.colorspace)) {
-    return a.u.RGBA.size == b.u.RGBA.size &&
-           std::memcmp(a.u.RGBA.rgba, b.u.RGBA.rgba, a.u.RGBA.size) == 0;
-  }
-  if (a.u.YUVA.y_size != b.u.YUVA.y_size ||
-      a.u.YUVA.u_size != b.u.YUVA.u_size ||
-      a.u.YUVA.v_size != b.u.YUVA.v_size ||
-      std::memcmp(a.u.YUVA.y, b.u.YUVA.y, a.u.YUVA.y_size) != 0 ||
-      std::memcmp(a.u.YUVA.u, b.u.YUVA.u, a.u.YUVA.u_size) != 0 ||
-      std::memcmp(a.u.YUVA.v, b.u.YUVA.v, a.u.YUVA.v_size) != 0) {
-    return false;
-  }
-  if (a.u.YUVA.a != nullptr || b.u.YUVA.a != nullptr) {
-    return a.u.YUVA.a != nullptr && b.u.YUVA.a != nullptr &&
-           a.u.YUVA.a_size == b.u.YUVA.a_size &&
-           std::memcmp(a.u.YUVA.a, b.u.YUVA.a, a.u.YUVA.a_size) == 0;
-  }
-  return true;
-}
-
 namespace {
 
 bool CropOrScaleAndEncodeOne(const CropOrScaleParams& crop_or_scale_params,

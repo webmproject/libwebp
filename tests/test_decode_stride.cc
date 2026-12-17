@@ -20,6 +20,7 @@
 
 #include "gtest/gtest.h"
 #include "src/webp/decode.h"
+#include "tests/dec_buffer_utils.h"
 #include "tests/file_utils.h"
 
 using testing::ReadTestFileToStringOrDie;
@@ -58,13 +59,8 @@ void TestNegativeStrideRGB(DecodeIntoFn decode_into,
       decode_into(data, data_size, output_ptr, buffer_size, -stride);
   ASSERT_NE(res_neg, nullptr);
 
-  // Compare.
-  for (int y = 0; y < h; ++y) {
-    const uint8_t* const row_pos = buffer_pos.data() + y * stride;
-    const uint8_t* const row_neg = buffer_neg.data() + (h - 1 - y) * stride;
-    EXPECT_EQ(memcmp(row_pos, row_neg, stride), 0)
-        << "Row mismatch at y = " << y;
-  }
+  EXPECT_TRUE(
+      ComparePlane(buffer_pos.data(), output_ptr, stride, -stride, stride, h));
 }
 
 void TestNegativeStrideYUV(const std::string& filename) {
@@ -104,26 +100,12 @@ void TestNegativeStrideYUV(const std::string& filename) {
                         uv_size, -uv_stride, v_ptr, uv_size, -uv_stride);
   ASSERT_NE(res_neg, nullptr);
 
-  // Compare Y plane.
-  for (int y = 0; y < h; ++y) {
-    const uint8_t* const row_pos = y_pos.data() + y * y_stride;
-    const uint8_t* const row_neg = y_neg.data() + (h - 1 - y) * y_stride;
-    EXPECT_EQ(memcmp(row_pos, row_neg, y_stride), 0)
-        << "Y plane row mismatch at y = " << y;
-  }
-
-  // Compare U and V planes.
-  for (int y = 0; y < uv_h; ++y) {
-    const uint8_t* const u_row_pos = u_pos.data() + y * uv_stride;
-    const uint8_t* const u_row_neg = u_neg.data() + (uv_h - 1 - y) * uv_stride;
-    EXPECT_EQ(memcmp(u_row_pos, u_row_neg, uv_stride), 0)
-        << "U plane row mismatch at y = " << y;
-
-    const uint8_t* const v_row_pos = v_pos.data() + y * uv_stride;
-    const uint8_t* const v_row_neg = v_neg.data() + (uv_h - 1 - y) * uv_stride;
-    EXPECT_EQ(memcmp(v_row_pos, v_row_neg, uv_stride), 0)
-        << "V plane row mismatch at y = " << y;
-  }
+  EXPECT_TRUE(
+      ComparePlane(y_pos.data(), y_ptr, y_stride, -y_stride, y_stride, h));
+  EXPECT_TRUE(ComparePlane(u_pos.data(), u_ptr, uv_stride, -uv_stride,
+                           uv_stride, uv_h));
+  EXPECT_TRUE(ComparePlane(v_pos.data(), v_ptr, uv_stride, -uv_stride,
+                           uv_stride, uv_h));
 }
 
 struct NegativeStrideRGBParam {
@@ -201,32 +183,19 @@ void TestAsymmetricStridesYUVA(const std::string& filename) {
             v_neg.data() + (uv_h - 1) * v_stride, v_size, -v_stride),
         nullptr);
 
-    for (int y = 0; y < src_h; ++y) {
-      EXPECT_EQ(
-          memcmp(y_ref.data() + y * src_w, y_pos.data() + y * y_stride, src_w),
-          0)
-          << "Y pos mismatch at y=" << y;
-      EXPECT_EQ(memcmp(y_ref.data() + y * src_w,
-                       y_neg.data() + (src_h - 1 - y) * y_stride, src_w),
-                0)
-          << "Y neg mismatch at y=" << y;
-    }
-    for (int y = 0; y < uv_h; ++y) {
-      EXPECT_EQ(
-          memcmp(u_ref.data() + y * uv_w, u_pos.data() + y * u_stride, uv_w), 0)
-          << "U pos mismatch at y=" << y;
-      EXPECT_EQ(memcmp(u_ref.data() + y * uv_w,
-                       u_neg.data() + (uv_h - 1 - y) * u_stride, uv_w),
-                0)
-          << "U neg mismatch at y=" << y;
-      EXPECT_EQ(
-          memcmp(v_ref.data() + y * uv_w, v_pos.data() + y * v_stride, uv_w), 0)
-          << "V pos mismatch at y=" << y;
-      EXPECT_EQ(memcmp(v_ref.data() + y * uv_w,
-                       v_neg.data() + (uv_h - 1 - y) * v_stride, uv_w),
-                0)
-          << "V neg mismatch at y=" << y;
-    }
+    EXPECT_TRUE(ComparePlane(y_ref.data(), y_pos.data(), src_w, y_stride, src_w,
+                             src_h));
+    EXPECT_TRUE(ComparePlane(y_ref.data(),
+                             y_neg.data() + (src_h - 1) * y_stride, src_w,
+                             -y_stride, src_w, src_h));
+    EXPECT_TRUE(
+        ComparePlane(u_ref.data(), u_pos.data(), uv_w, u_stride, uv_w, uv_h));
+    EXPECT_TRUE(ComparePlane(u_ref.data(), u_neg.data() + (uv_h - 1) * u_stride,
+                             uv_w, -u_stride, uv_w, uv_h));
+    EXPECT_TRUE(
+        ComparePlane(v_ref.data(), v_pos.data(), uv_w, v_stride, uv_w, uv_h));
+    EXPECT_TRUE(ComparePlane(v_ref.data(), v_neg.data() + (uv_h - 1) * v_stride,
+                             uv_w, -v_stride, uv_w, uv_h));
   }
 
   // Test WebPDecode and WebPIDecode with MODE_YUV and MODE_YUVA, even and odd
@@ -253,35 +222,15 @@ void TestAsymmetricStridesYUVA(const std::string& filename) {
 
       for (int flip : {0, 1}) {
         for (int incremental : {0, 1}) {
-          const int y_stride = w + 7;
-          const int u_stride = uv_w + 5;
-          const int v_stride = uv_w + 23;
-          const int a_stride = w + 13;
-          std::vector<uint8_t> y_buf(y_stride * h, 0x5a);
-          std::vector<uint8_t> u_buf(u_stride * uv_h, 0x5a);
-          std::vector<uint8_t> v_buf(v_stride * uv_h, 0x5a);
-          std::vector<uint8_t> a_buf(a_stride * h, 0x5a);
-
           WebPDecoderConfig config;
           ASSERT_TRUE(WebPInitDecoderConfig(&config));
           config.options = ref_config.options;
           config.options.flip = flip;
-          config.output.colorspace = mode;
-          config.output.is_external_memory = 1;
-          config.output.u.YUVA.y = y_buf.data();
-          config.output.u.YUVA.y_stride = y_stride;
-          config.output.u.YUVA.y_size = y_buf.size();
-          config.output.u.YUVA.u = u_buf.data();
-          config.output.u.YUVA.u_stride = u_stride;
-          config.output.u.YUVA.u_size = u_buf.size();
-          config.output.u.YUVA.v = v_buf.data();
-          config.output.u.YUVA.v_stride = v_stride;
-          config.output.u.YUVA.v_size = v_buf.size();
-          if (mode == MODE_YUVA) {
-            config.output.u.YUVA.a = a_buf.data();
-            config.output.u.YUVA.a_stride = a_stride;
-            config.output.u.YUVA.a_size = a_buf.size();
-          }
+          ExternalDecBuffer ext_buf;
+          ASSERT_TRUE(ext_buf.Init(
+              w, h, mode, &config.output, /*external_memory_mode=*/1,
+              StridePadding{/*y_or_rgba=*/7, /*u=*/5, /*v=*/23, /*a=*/13},
+              /*fill=*/0x5a));
 
           if (incremental) {
             WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
@@ -291,38 +240,26 @@ void TestAsymmetricStridesYUVA(const std::string& filename) {
           } else {
             ASSERT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_OK);
           }
+          EXPECT_TRUE(ext_buf.DescriptorMatches(config.output));
 
-          for (int y = 0; y < h; ++y) {
-            const int dst_y = flip ? (h - 1 - y) : y;
-            EXPECT_EQ(memcmp(ref_config.output.u.YUVA.y +
-                                 y * ref_config.output.u.YUVA.y_stride,
-                             y_buf.data() + dst_y * y_stride, w),
-                      0)
-                << "Y mismatch at y=" << y << " flip=" << flip
-                << " odd=" << odd_crop << " inc=" << incremental;
-            if (mode == MODE_YUVA) {
-              EXPECT_EQ(memcmp(ref_config.output.u.YUVA.a +
-                                   y * ref_config.output.u.YUVA.a_stride,
-                               a_buf.data() + dst_y * a_stride, w),
-                        0)
-                  << "A mismatch at y=" << y << " flip=" << flip
-                  << " odd=" << odd_crop << " inc=" << incremental;
-            }
-          }
-          for (int y = 0; y < uv_h; ++y) {
-            const int dst_y = flip ? (uv_h - 1 - y) : y;
-            EXPECT_EQ(memcmp(ref_config.output.u.YUVA.u +
-                                 y * ref_config.output.u.YUVA.u_stride,
-                             u_buf.data() + dst_y * u_stride, uv_w),
-                      0)
-                << "U mismatch at y=" << y << " flip=" << flip
-                << " odd=" << odd_crop << " inc=" << incremental;
-            EXPECT_EQ(memcmp(ref_config.output.u.YUVA.v +
-                                 y * ref_config.output.u.YUVA.v_stride,
-                             v_buf.data() + dst_y * v_stride, uv_w),
-                      0)
-                << "V mismatch at y=" << y << " flip=" << flip
-                << " odd=" << odd_crop << " inc=" << incremental;
+          const WebPYUVABuffer& ref = ref_config.output.u.YUVA;
+          const auto check = [&](const uint8_t* rp, int rs,
+                                 const std::vector<uint8_t>& actual, int as,
+                                 int pw, int ph) {
+            return ComparePlane(rp, actual.data() + (flip ? (ph - 1) * as : 0),
+                                rs, flip ? -as : as, pw, ph);
+          };
+          EXPECT_TRUE(check(ref.y, ref.y_stride, ext_buf.y,
+                            ext_buf.y_or_rgba_stride, w, h))
+              << "flip=" << flip << " odd=" << odd_crop
+              << " inc=" << incremental;
+          EXPECT_TRUE(check(ref.u, ref.u_stride, ext_buf.u, ext_buf.u_stride,
+                            uv_w, uv_h));
+          EXPECT_TRUE(check(ref.v, ref.v_stride, ext_buf.v, ext_buf.v_stride,
+                            uv_w, uv_h));
+          if (mode == MODE_YUVA) {
+            EXPECT_TRUE(
+                check(ref.a, ref.a_stride, ext_buf.a, ext_buf.a_stride, w, h));
           }
           WebPFreeDecBuffer(&config.output);
         }
@@ -354,12 +291,6 @@ TEST(WebPDecodeStride, ModeYUVIgnoresAlphaPointer) {
       for (int scale : {0, 1}) {
         const int dst_w = scale ? (w / 2) : w;
         const int dst_h = scale ? (h / 2) : h;
-        const int dst_uv_w = (dst_w + 1) / 2;
-        const int dst_uv_h = (dst_h + 1) / 2;
-
-        std::vector<uint8_t> y_buf(dst_w * dst_h, 0);
-        std::vector<uint8_t> u_buf(dst_uv_w * dst_uv_h, 0);
-        std::vector<uint8_t> v_buf(dst_uv_w * dst_uv_h, 0);
         uint8_t dummy_alpha = 0xcd;
 
         WebPDecoderConfig config;
@@ -370,17 +301,8 @@ TEST(WebPDecodeStride, ModeYUVIgnoresAlphaPointer) {
           config.options.scaled_width = dst_w;
           config.options.scaled_height = dst_h;
         }
-        config.output.colorspace = MODE_YUV;
-        config.output.is_external_memory = 1;
-        config.output.u.YUVA.y = y_buf.data();
-        config.output.u.YUVA.y_stride = dst_w;
-        config.output.u.YUVA.y_size = y_buf.size();
-        config.output.u.YUVA.u = u_buf.data();
-        config.output.u.YUVA.u_stride = dst_uv_w;
-        config.output.u.YUVA.u_size = u_buf.size();
-        config.output.u.YUVA.v = v_buf.data();
-        config.output.u.YUVA.v_stride = dst_uv_w;
-        config.output.u.YUVA.v_size = v_buf.size();
+        ExternalDecBuffer ext_buf;
+        ASSERT_TRUE(ext_buf.Init(dst_w, dst_h, MODE_YUV, &config.output));
         // Set non-NULL alpha pointer with 0 stride/size in MODE_YUV (not YUVA).
         config.output.u.YUVA.a = &dummy_alpha;
         config.output.u.YUVA.a_stride = 0;
@@ -424,30 +346,20 @@ TEST(WebPDecodeStride, CheckDecBufferOverflowAndValidateCropScale) {
   {
     WebPDecoderConfig config;
     ASSERT_TRUE(WebPInitDecoderConfig(&config));
-    config.output.colorspace = MODE_RGBA;
-    config.output.is_external_memory = 1;
-    config.output.u.RGBA.rgba = dummy;
+    ExternalDecBuffer ext;
+    ASSERT_TRUE(ext.Init(/*width=*/4, /*height=*/1, MODE_RGBA, &config.output));
     config.output.u.RGBA.stride = INT_MIN;
-    config.output.u.RGBA.size = sizeof(dummy);
     EXPECT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_INVALID_PARAM);
   }
   {
     WebPDecoderConfig config;
     ASSERT_TRUE(WebPInitDecoderConfig(&config));
-    config.output.colorspace = MODE_YUVA;
-    config.output.is_external_memory = 1;
-    config.output.u.YUVA.y = dummy;
-    config.output.u.YUVA.u = dummy;
-    config.output.u.YUVA.v = dummy;
-    config.output.u.YUVA.a = dummy;
+    ExternalDecBuffer ext;
+    ASSERT_TRUE(ext.Init(/*width=*/4, /*height=*/4, MODE_YUVA, &config.output));
     config.output.u.YUVA.y_stride = INT_MIN;
     config.output.u.YUVA.u_stride = INT_MIN;
     config.output.u.YUVA.v_stride = INT_MIN;
     config.output.u.YUVA.a_stride = INT_MIN;
-    config.output.u.YUVA.y_size = sizeof(dummy);
-    config.output.u.YUVA.u_size = sizeof(dummy);
-    config.output.u.YUVA.v_size = sizeof(dummy);
-    config.output.u.YUVA.a_size = sizeof(dummy);
     EXPECT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_INVALID_PARAM);
   }
 
@@ -496,7 +408,7 @@ TEST(WebPDecodeStride, EmitFancyRGBLargeStride) {
   if (map == MAP_FAILED) return;
 
   // Decode reference with normal stride.
-  std::vector<uint8_t> ref(kCropW * 4 * kCropH, 0);
+  ExternalDecBuffer ref;
   {
     WebPDecoderConfig config;
     ASSERT_TRUE(WebPInitDecoderConfig(&config));
@@ -506,11 +418,7 @@ TEST(WebPDecodeStride, EmitFancyRGBLargeStride) {
     config.options.crop_width = kCropW;
     config.options.crop_height = kCropH;
     config.options.no_fancy_upsampling = 0;
-    config.output.colorspace = MODE_RGBA;
-    config.output.is_external_memory = 1;
-    config.output.u.RGBA.rgba = ref.data();
-    config.output.u.RGBA.stride = kCropW * 4;
-    config.output.u.RGBA.size = ref.size();
+    ASSERT_TRUE(ref.Init(kCropW, kCropH, MODE_RGBA, &config.output));
     ASSERT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_OK);
   }
 
@@ -532,12 +440,8 @@ TEST(WebPDecodeStride, EmitFancyRGBLargeStride) {
     ASSERT_EQ(WebPDecode(data, data_size, &config), VP8_STATUS_OK);
   }
 
-  for (int y = 0; y < kCropH; ++y) {
-    const uint8_t* const row = static_cast<const uint8_t*>(map) +
-                               static_cast<ptrdiff_t>(y) * kLargeStride;
-    EXPECT_EQ(memcmp(row, ref.data() + y * kCropW * 4, kCropW * 4), 0)
-        << "y=" << y;
-  }
+  EXPECT_TRUE(ComparePlane(static_cast<const uint8_t*>(map), ref.rgba.data(),
+                           kLargeStride, kCropW * 4, kCropW * 4, kCropH));
 
   munmap(map, kMapSize);
 }

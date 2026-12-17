@@ -525,12 +525,10 @@ TEST(AdvancedApi, RejectsIntMinStride) {
       WebPDecoderConfig config;
       ASSERT_TRUE(WebPInitDecoderConfig(&config));
       config.options.flip = flip;
-      config.output.colorspace = MODE_RGBA;
-      config.output.is_external_memory = 1;
-      uint8_t out[4] = {0};
-      config.output.u.RGBA.rgba = out;
+      ExternalDecBuffer ext;
+      ASSERT_TRUE(
+          ext.Init(/*width=*/1, /*height=*/1, MODE_RGBA, &config.output));
       config.output.u.RGBA.stride = int_min;
-      config.output.u.RGBA.size = sizeof(out);
       EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
     }
 
@@ -539,21 +537,10 @@ TEST(AdvancedApi, RejectsIntMinStride) {
       WebPDecoderConfig config;
       ASSERT_TRUE(WebPInitDecoderConfig(&config));
       config.options.flip = flip;
-      config.output.colorspace = MODE_YUVA;
-      config.output.is_external_memory = 1;
-      uint8_t y = 0, u = 0, v = 0, a = 0;
-      config.output.u.YUVA.y = &y;
-      config.output.u.YUVA.u = &u;
-      config.output.u.YUVA.v = &v;
-      config.output.u.YUVA.a = &a;
-      config.output.u.YUVA.y_size = 1;
-      config.output.u.YUVA.u_size = 1;
-      config.output.u.YUVA.v_size = 1;
-      config.output.u.YUVA.a_size = 1;
+      ExternalDecBuffer ext;
+      ASSERT_TRUE(
+          ext.Init(/*width=*/1, /*height=*/1, MODE_YUVA, &config.output));
       config.output.u.YUVA.y_stride = int_min;
-      config.output.u.YUVA.u_stride = 1;
-      config.output.u.YUVA.v_stride = 1;
-      config.output.u.YUVA.a_stride = 1;
       EXPECT_EQ(WebPDecode(webp, webp_size, &config), VP8_STATUS_INVALID_PARAM);
     }
   }
