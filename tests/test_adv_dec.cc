@@ -548,4 +548,102 @@ TEST(AdvancedApi, RejectsIntMinStride) {
   WebPFree(webp);
 }
 
+TEST(AdvancedApi, FlipBufferRejectsIntMinStride) {
+  const int int_min = std::numeric_limits<int>::min();
+  EXPECT_EQ(WebPFlipBuffer(nullptr), VP8_STATUS_INVALID_PARAM);
+
+  auto init_buf = [](int width, int height, WEBP_CSP_MODE mode,
+                     ExternalDecBuffer* ext, WebPDecBuffer* buf) {
+    if (!WebPInitDecBuffer(buf) || !ext->Init(width, height, mode, buf)) {
+      return false;
+    }
+    buf->width = width;
+    buf->height = height;
+    return true;
+  };
+
+  {
+    ExternalDecBuffer ext;
+    WebPDecBuffer buf;
+    ASSERT_TRUE(init_buf(/*width=*/2, /*height=*/1, MODE_RGBA, &ext, &buf));
+    buf.u.RGBA.stride = int_min;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+    EXPECT_EQ(buf.u.RGBA.stride, int_min);
+    buf.u.RGBA.stride = ext.y_or_rgba_stride;
+    EXPECT_TRUE(ext.DescriptorMatches(buf));
+  }
+
+  for (int WebPYUVABuffer::* stride_field :
+       {&WebPYUVABuffer::y_stride, &WebPYUVABuffer::u_stride,
+        &WebPYUVABuffer::v_stride, &WebPYUVABuffer::a_stride}) {
+    ExternalDecBuffer ext;
+    WebPDecBuffer buf;
+    ASSERT_TRUE(init_buf(/*width=*/2, /*height=*/2, MODE_YUVA, &ext, &buf));
+    const int orig_stride = buf.u.YUVA.*stride_field;
+    buf.u.YUVA.*stride_field = int_min;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+    EXPECT_EQ(buf.u.YUVA.*stride_field, int_min);
+    buf.u.YUVA.*stride_field = orig_stride;
+    EXPECT_TRUE(ext.DescriptorMatches(buf));
+  }
+
+  // Alpha plane is ignored for MODE_YUV.
+  {
+    ExternalDecBuffer ext;
+    WebPDecBuffer buf;
+    uint8_t a_dummy[4] = {};
+    ASSERT_TRUE(init_buf(/*width=*/2, /*height=*/2, MODE_YUV, &ext, &buf));
+    buf.u.YUVA.a = a_dummy;
+    buf.u.YUVA.a_stride = int_min;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_OK);
+    EXPECT_EQ(buf.u.YUVA.y, ext.y.data() + ext.y_or_rgba_stride);
+    EXPECT_EQ(buf.u.YUVA.y_stride, -ext.y_or_rgba_stride);
+    EXPECT_EQ(buf.u.YUVA.u_stride, -ext.u_stride);
+    EXPECT_EQ(buf.u.YUVA.v_stride, -ext.v_stride);
+    EXPECT_EQ(buf.u.YUVA.a, a_dummy);
+    EXPECT_EQ(buf.u.YUVA.a_stride, int_min);
+  }
+
+  // MODE_YUVA requires a non-null alpha plane per CheckDecBuffer().
+  {
+    ExternalDecBuffer ext;
+    WebPDecBuffer buf;
+    ASSERT_TRUE(init_buf(/*width=*/2, /*height=*/2, MODE_YUVA, &ext, &buf));
+    buf.u.YUVA.a = nullptr;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+    EXPECT_EQ(buf.u.YUVA.a, nullptr);
+    buf.u.YUVA.a = ext.a.data();
+    EXPECT_TRUE(ext.DescriptorMatches(buf));
+  }
+
+  // Non-positive and INT_MAX dimensions are rejected without overflow.
+  for (int bad_dim : {0, -1, std::numeric_limits<int>::max()}) {
+    ExternalDecBuffer ext;
+    WebPDecBuffer buf;
+    ASSERT_TRUE(init_buf(/*width=*/2, /*height=*/2, MODE_YUV, &ext, &buf));
+    buf.width = bad_dim;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+    buf.width = 2;
+    buf.height = bad_dim;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+  }
+
+  // Negative-stride pointer underflow is rejected without mutating the buffer.
+  {
+    WebPDecBuffer buf;
+    ASSERT_TRUE(WebPInitDecBuffer(&buf));
+    uint8_t* const low_ptr =
+        reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x1000));
+    buf.colorspace = MODE_RGBA;
+    buf.width = 1;
+    buf.height = 2;
+    buf.u.RGBA.rgba = low_ptr;
+    buf.u.RGBA.stride = -0x1000;
+    buf.u.RGBA.size = 0x1004;
+    EXPECT_EQ(WebPFlipBuffer(&buf), VP8_STATUS_INVALID_PARAM);
+    EXPECT_EQ(buf.u.RGBA.rgba, low_ptr);
+    EXPECT_EQ(buf.u.RGBA.stride, -0x1000);
+  }
+}
+
 }  // namespace
