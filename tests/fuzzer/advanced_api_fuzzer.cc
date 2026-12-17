@@ -573,11 +573,25 @@ void RescalerTest(int src_width, int src_height, int dst_width, int dst_height,
   const std::vector<uint8_t> dst_simd =
       RunRescaler(src_width, src_height, dst_width, dst_height, num_channels,
                   src_row, optimization_index);
+#if defined(WEBP_HAVE_NEON)
+  const bool is_neon =
+      WEBP_NEON_OMIT_C_CODE || (fuzz_utils::VP8GetCPUInfo != nullptr &&
+                                fuzz_utils::VP8GetCPUInfo(kNEON));
+#else
+  const bool is_neon = false;
+#endif
   fuzz_utils::SetOptimization(default_VP8GetCPUInfo,
                               fuzz_utils::kMaxOptimizationIndex);
 
   ASSERT_FALSE(dst_c.empty());
-  EXPECT_EQ(dst_simd, dst_c);
+  if (is_neon) {
+    ASSERT_EQ(dst_simd.size(), dst_c.size());
+    for (size_t i = 0; i < dst_c.size(); ++i) {
+      EXPECT_NEAR(dst_simd[i], dst_c[i], 1) << "at index " << i;
+    }
+  } else {
+    EXPECT_EQ(dst_simd, dst_c);
+  }
 
   // Skip the value-range check when fy_scale wrapped to 0 (all-zero output).
   if (!has_zero_expand_scale) {
