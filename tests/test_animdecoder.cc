@@ -554,17 +554,17 @@ TEST(AnimDecoderAPITest, SparseFramesResetFullCanvasCheck) {
   EXPECT_EQ(0, memcmp(first_frame_ref.data(), buf, canvas_bytes));
 }
 
-// Verifies that when many tiny sparse frames push the demux traversal cost past
-// the bounding-box area, resetting falls back to clearing the bounding box and
-// restores the clean first-frame state.
+// Verifies that when many tiny sparse frames push the dirty area plus linear
+// demux traversal cost past the bounding-box area, resetting falls back to
+// clearing the bounding box and restores the clean first-frame state.
 TEST(AnimDecoderAPITest, HighFrameCountSparseResetFallsBackToBbox) {
   constexpr uint32_t kCanvasWidth = 16;
   constexpr uint32_t kCanvasHeight = 16;
-  constexpr int kNumFrames = 30;
+  constexpr int kNumFrames = 130;
   std::string body = MakeAnimHeader(kCanvasWidth, kCanvasHeight);
 
-  // 30 1x1 corner frames: dirty_frame_area (30) < bbox_area (256), while
-  // dirty_frame_area + demux_hops (30 + 465 = 495) > bbox_area (256).
+  // 130 1x1 corner frames: dirty_frame_area (130) < bbox_area (225), while
+  // dirty_frame_area + num_dirty_frames (130 + 130 = 260) > bbox_area (225).
   AppendANMFFrame(0, 0, 1, 1, 10, 20, 30, 255, WEBP_MUX_DISPOSE_NONE,
                   WEBP_MUX_NO_BLEND, body);
   for (int i = 1; i < kNumFrames; ++i) {
@@ -665,6 +665,104 @@ TEST(AnimDecoderAPITest, SparseFramesResetLargeCanvas) {
     EXPECT_EQ(100, buf[off_bl]);
     EXPECT_EQ(255, buf[off_bl + 3]);
 
+    EXPECT_EQ(0, WebPAnimDecoderHasMoreFrames(dec.get()));
+    WebPAnimDecoderReset(dec.get());
+  }
+}
+
+// Verifies that many intermediate DISPOSE_BACKGROUND frames do not leave stale
+// pixels when resetting either mid-stream (right after a DISPOSE_BACKGROUND
+// frame) or after a full pass, even when their cumulative area exceeds the
+// dirty bounding box.
+TEST(AnimDecoderAPITest, SparseFramesDisposedBackgroundReset) {
+  constexpr uint32_t kCanvasWidth = 16;
+  constexpr uint32_t kCanvasHeight = 16;
+  constexpr int kDisposedFrames = 20;
+  std::string body = MakeAnimHeader(kCanvasWidth, kCanvasHeight);
+
+  // Frame 0: 1x1 at top-left, retained.
+  AppendANMFFrame(0, 0, 1, 1, 10, 20, 30, 255, WEBP_MUX_DISPOSE_NONE,
+                  WEBP_MUX_NO_BLEND, body);
+  // 20 x 4x4 DISPOSE_BACKGROUND frames: total area 320 > bbox_area (225), so
+  // only the final undisposed frame should contribute on mid-stream reset.
+  for (int i = 0; i < kDisposedFrames; ++i) {
+    AppendANMFFrame(4, 4, 4, 4, 40, 50, 60, 255, WEBP_MUX_DISPOSE_BACKGROUND,
+                    WEBP_MUX_NO_BLEND, body);
+  }
+  // Final frame: 1x1 at bottom-right, retained.
+  AppendANMFFrame(kCanvasWidth - 2, kCanvasHeight - 2, 1, 1, 70, 80, 90, 255,
+                  WEBP_MUX_DISPOSE_NONE, WEBP_MUX_NO_BLEND, body);
+
+  std::string riff;
+  AppendChunk("RIFF", body, riff);
+  const WebPData webp_data = {reinterpret_cast<const uint8_t*>(riff.data()),
+                              riff.size()};
+
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> dec(
+      WebPAnimDecoderNew(&webp_data, nullptr), &WebPAnimDecoderDelete);
+  ASSERT_NE(dec, nullptr);
+
+  const size_t canvas_bytes = kCanvasWidth * kCanvasHeight * 4;
+  std::vector<uint8_t> first_frame_ref(canvas_bytes);
+  uint8_t* buf = nullptr;
+  int timestamp = 0;
+
+  // Full pass, capturing Frame 0 as reference.
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  memcpy(first_frame_ref.data(), buf, canvas_bytes);
+  while (WebPAnimDecoderHasMoreFrames(dec.get())) {
+    ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  }
+  WebPAnimDecoderReset(dec.get());
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  EXPECT_EQ(0, memcmp(first_frame_ref.data(), buf, canvas_bytes));
+
+  // Mid-stream reset right after a DISPOSE_BACKGROUND frame.
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  WebPAnimDecoderReset(dec.get());
+  ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+  EXPECT_EQ(0, memcmp(first_frame_ref.data(), buf, canvas_bytes));
+}
+
+// Verifies O(1) demux frame indexing and per-frame sparse reset with enough
+// frames that a quadratic demux traversal estimate would exceed bbox_area.
+TEST(AnimDecoderAPITest, SparseFramesHighFrameCountReset) {
+  constexpr uint32_t kCanvasWidth = 1024;
+  constexpr uint32_t kCanvasHeight = 1024;
+  constexpr int kNumFrames = 2000;
+  std::string body = MakeAnimHeader(kCanvasWidth, kCanvasHeight);
+
+  AppendANMFFrame(0, 0, 1, 1, 10, 20, 30, 255, WEBP_MUX_DISPOSE_NONE,
+                  WEBP_MUX_NO_BLEND, body);
+  for (int i = 1; i < kNumFrames; ++i) {
+    AppendANMFFrame(kCanvasWidth - 2, kCanvasHeight - 2, 1, 1, 40, 50, 60, 255,
+                    WEBP_MUX_DISPOSE_NONE, WEBP_MUX_NO_BLEND, body);
+  }
+
+  std::string riff;
+  AppendChunk("RIFF", body, riff);
+  const WebPData webp_data = {reinterpret_cast<const uint8_t*>(riff.data()),
+                              riff.size()};
+
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> dec(
+      WebPAnimDecoderNew(&webp_data, nullptr), &WebPAnimDecoderDelete);
+  ASSERT_NE(dec, nullptr);
+
+  const size_t stride = kCanvasWidth * 4;
+  const size_t off_br = (kCanvasHeight - 2) * stride + (kCanvasWidth - 2) * 4;
+  for (int loop = 0; loop < 2; ++loop) {
+    uint8_t* buf = nullptr;
+    int timestamp = 0;
+    ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+    EXPECT_EQ(10, buf[0]);
+    EXPECT_EQ(255, buf[3]);
+    EXPECT_EQ(0, buf[off_br + 3]);
+    for (int i = 1; i < kNumFrames; ++i) {
+      ASSERT_EQ(1, WebPAnimDecoderGetNext(dec.get(), &buf, &timestamp));
+    }
+    EXPECT_EQ(40, buf[off_br]);
+    EXPECT_EQ(255, buf[off_br + 3]);
     EXPECT_EQ(0, WebPAnimDecoderHasMoreFrames(dec.get()));
     WebPAnimDecoderReset(dec.get());
   }

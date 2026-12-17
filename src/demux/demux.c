@@ -74,7 +74,8 @@ struct WebPDemuxer {
   int num_frames;
   Frame* frames;
   Frame** frames_tail;
-  Chunk* chunks;  // non-image chunks
+  Frame** frame_index;  // O(1) lookup by (frame_num - 1) when num_frames > 1.
+  Chunk* chunks;        // non-image chunks
   Chunk** chunks_tail;
 };
 
@@ -777,6 +778,23 @@ WebPDemuxer* WebPDemuxInternal(const WebPData* data, int allow_partial,
     WebPDemuxDelete(dmux);
     return NULL;
   }
+  if (dmux->num_frames > 1) {
+    Frame** const frame_index = (Frame**)WebPSafeMalloc(
+        (uint64_t)dmux->num_frames, sizeof(*frame_index));
+    Frame* f;
+    int i = 0;
+    if (frame_index == NULL) {
+      if (state != NULL) *state = WEBP_DEMUX_PARSE_ERROR;
+      WebPDemuxDelete(dmux);
+      return NULL;
+    }
+    for (f = dmux->frames; f != NULL && i < dmux->num_frames; f = f->next) {
+      assert(f->frame_num == i + 1);
+      frame_index[i++] = f;
+    }
+    assert(f == NULL && i == dmux->num_frames);
+    dmux->frame_index = frame_index;
+  }
   return dmux;
 }
 
@@ -795,6 +813,7 @@ void WebPDemuxDelete(WebPDemuxer* dmux) {
     c = c->next;
     WebPSafeFree(cur_chunk);
   }
+  WebPSafeFree(dmux->frame_index);
   WebPSafeFree(dmux);
 }
 
@@ -825,6 +844,12 @@ uint32_t WebPDemuxGetI(const WebPDemuxer* dmux, WebPFormatFeature feature) {
 
 static const Frame* GetFrame(const WebPDemuxer* const dmux, int frame_num) {
   const Frame* f;
+  if (dmux->frame_index != NULL && frame_num >= 1 &&
+      frame_num <= dmux->num_frames) {
+    f = dmux->frame_index[frame_num - 1];
+    assert(f->frame_num == frame_num);
+    return f;
+  }
   for (f = dmux->frames; f != NULL; f = f->next) {
     if (frame_num == f->frame_num) break;
   }
