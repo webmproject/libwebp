@@ -138,12 +138,27 @@ static WEBP_INLINE uint32_t HorizontalSum_NEON(uint32x4_t v) {
 #endif
 }
 
-// Unconditional scalar sum of VP8LFastSLog2() over the 4 lanes
-static WEBP_INLINE uint64_t SumFastSLog2x4_NEON(uint32x4_t v) {
-  return VP8LFastSLog2(vgetq_lane_u32(v, 0)) +
-         VP8LFastSLog2(vgetq_lane_u32(v, 1)) +
-         VP8LFastSLog2(vgetq_lane_u32(v, 2)) +
-         VP8LFastSLog2(vgetq_lane_u32(v, 3));
+// Sum VP8LFastSLog2(x) + VP8LFastSLog2(x + y) over 4 lanes, skipping zero quads
+// and zero lanes (VP8LFastSLog2(0) == 0).
+static WEBP_INLINE uint64_t SumCombinedSLog2x4_NEON(uint32x4_t x,
+                                                    uint32x4_t y) {
+  // X and Y are unsigned, so (x | y) == 0 iff all 4 lanes in both are zero.
+  const uint32x4_t or_xy = vorrq_u32(x, y);
+  const uint32x2_t or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
+  if ((vget_lane_u32(or2, 0) | vget_lane_u32(or2, 1)) == 0) return 0;
+  {
+    const uint32x4_t xy = vaddq_u32(x, y);
+    const uint32_t x0 = vgetq_lane_u32(x, 0), xy0 = vgetq_lane_u32(xy, 0);
+    const uint32_t x1 = vgetq_lane_u32(x, 1), xy1 = vgetq_lane_u32(xy, 1);
+    const uint32_t x2 = vgetq_lane_u32(x, 2), xy2 = vgetq_lane_u32(xy, 2);
+    const uint32_t x3 = vgetq_lane_u32(x, 3), xy3 = vgetq_lane_u32(xy, 3);
+    uint64_t s = 0;
+    if ((x0 | xy0) != 0) s += (x0 ? VP8LFastSLog2(x0) : 0) + VP8LFastSLog2(xy0);
+    if ((x1 | xy1) != 0) s += (x1 ? VP8LFastSLog2(x1) : 0) + VP8LFastSLog2(xy1);
+    if ((x2 | xy2) != 0) s += (x2 ? VP8LFastSLog2(x2) : 0) + VP8LFastSLog2(xy2);
+    if ((x3 | xy3) != 0) s += (x3 ? VP8LFastSLog2(x3) : 0) + VP8LFastSLog2(xy3);
+    return s;
+  }
 }
 
 static uint64_t CombinedShannonEntropy_NEON(const uint32_t X[256],
@@ -192,14 +207,9 @@ static uint64_t CombinedShannonEntropy_NEON(const uint32_t X[256],
                   vorrq_u32(vorrq_u32(y0, y1), vorrq_u32(y2, y3)));
     const uint32x2_t or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
     if ((vget_lane_u32(or2, 0) | vget_lane_u32(or2, 1)) != 0) {
-      const uint32x4_t xy0 = vaddq_u32(x0, y0);
-      const uint32x4_t xy1 = vaddq_u32(x1, y1);
-      const uint32x4_t xy2 = vaddq_u32(x2, y2);
-      const uint32x4_t xy3 = vaddq_u32(x3, y3);
-      retval += SumFastSLog2x4_NEON(x0) + SumFastSLog2x4_NEON(xy0) +
-                SumFastSLog2x4_NEON(x1) + SumFastSLog2x4_NEON(xy1) +
-                SumFastSLog2x4_NEON(x2) + SumFastSLog2x4_NEON(xy2) +
-                SumFastSLog2x4_NEON(x3) + SumFastSLog2x4_NEON(xy3);
+      retval +=
+          SumCombinedSLog2x4_NEON(x0, y0) + SumCombinedSLog2x4_NEON(x1, y1) +
+          SumCombinedSLog2x4_NEON(x2, y2) + SumCombinedSLog2x4_NEON(x3, y3);
     }
   }
   retval = VP8LFastSLog2(sumX) + VP8LFastSLog2(sumXY) - retval;
