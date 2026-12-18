@@ -243,9 +243,10 @@ struct VP8Decoder {
   VP8FInfo* f_info;  // filter strength info
   uint8_t* WEBP_COUNTED_BY_OR_NULL(YUV_SIZE) yuv_b;  // main block for Y/U/V
 
-  uint8_t* cache_y;  // macroblock row for storing unfiltered samples
-  uint8_t* cache_u;
-  uint8_t* cache_v;
+  // Macroblock row for storing unfiltered samples.
+  uint8_t* WEBP_BIDI_INDEXABLE cache_y;
+  uint8_t* WEBP_BIDI_INDEXABLE cache_u;
+  uint8_t* WEBP_BIDI_INDEXABLE cache_v;
   int cache_y_stride;
   int cache_uv_stride;
 
