@@ -50,8 +50,9 @@ static int CheckMode(int mb_x, int mb_y, int mode) {
   return mode;
 }
 
-static void Copy32b(uint8_t* const dst, const uint8_t* const src) {
-  WEBP_UNSAFE_MEMCPY(dst, src, 4);
+static void Copy32b(uint8_t* const WEBP_COUNTED_BY(4) dst,
+                    const uint8_t* const WEBP_COUNTED_BY(4) src) {
+  memcpy(dst, src, 4);
 }
 
 static WEBP_INLINE void DoTransform(uint32_t bits, const int16_t* const src,
@@ -88,9 +89,9 @@ static void ReconstructRow(const VP8Decoder* const dec,
   int mb_x;
   const int mb_y = ctx->mb_y;
   const int cache_id = ctx->id;
-  uint8_t* const y_dst = dec->yuv_b + Y_OFF;
-  uint8_t* const u_dst = dec->yuv_b + U_OFF;
-  uint8_t* const v_dst = dec->yuv_b + V_OFF;
+  uint8_t* WEBP_BIDI_INDEXABLE const y_dst = dec->yuv_b + Y_OFF;
+  uint8_t* WEBP_BIDI_INDEXABLE const u_dst = dec->yuv_b + U_OFF;
+  uint8_t* WEBP_BIDI_INDEXABLE const v_dst = dec->yuv_b + V_OFF;
 
   // Initialize left-most block.
   for (j = 0; j < 16; ++j) {
@@ -107,9 +108,9 @@ static void ReconstructRow(const VP8Decoder* const dec,
   } else {
     // we only need to do this init once at block (0,0).
     // Afterward, it remains valid for the whole topmost row.
-    WEBP_UNSAFE_MEMSET(y_dst - BPS - 1, 127, 16 + 4 + 1);
-    WEBP_UNSAFE_MEMSET(u_dst - BPS - 1, 127, 8 + 1);
-    WEBP_UNSAFE_MEMSET(v_dst - BPS - 1, 127, 8 + 1);
+    memset(y_dst - BPS - 1, 127, 16 + 4 + 1);
+    memset(u_dst - BPS - 1, 127, 8 + 1);
+    memset(v_dst - BPS - 1, 127, 8 + 1);
   }
 
   // Reconstruct one row.
@@ -135,20 +136,21 @@ static void ReconstructRow(const VP8Decoder* const dec,
       int n;
 
       if (mb_y > 0) {
-        WEBP_UNSAFE_MEMCPY(y_dst - BPS, top_yuv[0].y, 16);
-        WEBP_UNSAFE_MEMCPY(u_dst - BPS, top_yuv[0].u, 8);
-        WEBP_UNSAFE_MEMCPY(v_dst - BPS, top_yuv[0].v, 8);
+        memcpy(y_dst - BPS, top_yuv[0].y, 16);
+        memcpy(u_dst - BPS, top_yuv[0].u, 8);
+        memcpy(v_dst - BPS, top_yuv[0].v, 8);
       }
 
       // predict and add residuals
       if (block->is_i4x4) {  // 4x4
-        uint32_t* const top_right = (uint32_t*)(y_dst - BPS + 16);
+        uint32_t* WEBP_BIDI_INDEXABLE const top_right =
+            (uint32_t*)(y_dst - BPS + 16);
 
         if (mb_y > 0) {
           if (mb_x >= dec->mb_w - 1) {  // on rightmost border
-            WEBP_UNSAFE_MEMSET(top_right, top_yuv[0].y[15], sizeof(*top_right));
+            memset(top_right, top_yuv[0].y[15], sizeof(*top_right));
           } else {
-            WEBP_UNSAFE_MEMCPY(top_right, top_yuv[1].y, sizeof(*top_right));
+            memcpy(top_right, top_yuv[1].y, sizeof(*top_right));
           }
         }
         // replicate the top-right pixels below
@@ -181,9 +183,9 @@ static void ReconstructRow(const VP8Decoder* const dec,
 
       // stash away top samples for next block
       if (mb_y < dec->mb_h - 1) {
-        WEBP_UNSAFE_MEMCPY(top_yuv[0].y, y_dst + 15 * BPS, 16);
-        WEBP_UNSAFE_MEMCPY(top_yuv[0].u, u_dst + 7 * BPS, 8);
-        WEBP_UNSAFE_MEMCPY(top_yuv[0].v, v_dst + 7 * BPS, 8);
+        memcpy(top_yuv[0].y, y_dst + 15 * BPS, 16);
+        memcpy(top_yuv[0].u, u_dst + 7 * BPS, 8);
+        memcpy(top_yuv[0].v, v_dst + 7 * BPS, 8);
       }
     }
     // Transfer reconstructed samples from yuv_b cache to final destination.
@@ -773,7 +775,9 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
 
   mem = (uint8_t*)WEBP_ALIGN(mem);
   assert((yuv_size & WEBP_ALIGN_CST) == 0);
-  dec->yuv_b = mem;
+  // 'mem' is an unsafe cursor into dec->mem; yuv_size bytes (plus the
+  // alignment slack) are counted in 'needed' above.
+  dec->yuv_b = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, mem, yuv_size);
   mem += yuv_size;
 
   dec->mb_data = (VP8MBData*)mem;

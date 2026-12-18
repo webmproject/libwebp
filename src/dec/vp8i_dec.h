@@ -241,7 +241,7 @@ struct VP8Decoder {
 
   VP8MB* mb_info;    // contextual macroblock info (mb_w + 1)
   VP8FInfo* f_info;  // filter strength info
-  uint8_t* yuv_b;    // main block for Y/U/V (size = YUV_SIZE)
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(YUV_SIZE) yuv_b;  // main block for Y/U/V
 
   uint8_t* cache_y;  // macroblock row for storing unfiltered samples
   uint8_t* cache_u;
