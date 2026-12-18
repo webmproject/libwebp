@@ -17,6 +17,7 @@
 #include "src/dec/vp8_dec.h"
 #include "src/dec/webpi_dec.h"
 #include "src/dsp/dsp.h"
+#include "src/utils/bounds_safety.h"
 #include "src/utils/filters_utils.h"
 #include "src/webp/types.h"
 
@@ -40,11 +41,13 @@ struct ALPHDecoder {
   int use_8b_decode;  // Although alpha channel requires only 1 byte per
                       // pixel, sometimes VP8LDecoder may need to allocate
                       // 4 bytes per pixel internally during decode.
-  uint8_t* output;
-  const uint8_t* prev_line;  // last output row (or NULL)
-  int num_output_rows;       // number of rows allocated in output
-  int output_start_row;      // image row index corresponding to output[0]
-  int min_needed_row;        // earliest row still needed by caller
+  uint8_t* WEBP_BIDI_INDEXABLE output;
+  // Last output row (or NULL). Retain the bounds of the whole window so that
+  // the row pointer can be moved back when the window slides.
+  const uint8_t* WEBP_BIDI_INDEXABLE prev_line;
+  int num_output_rows;   // number of rows allocated in output
+  int output_start_row;  // image row index corresponding to output[0]
+  int min_needed_row;    // earliest row still needed by caller
 };
 
 //------------------------------------------------------------------------------
@@ -67,6 +70,17 @@ void WebPShiftAlphaWindow(ALPHDecoder* const alph_dec, int current_end_row,
 static WEBP_INLINE ptrdiff_t
 GetAlphaWindowRowOffset(const ALPHDecoder* const alph_dec, int row) {
   return (ptrdiff_t)(row - alph_dec->output_start_row) * alph_dec->width;
+}
+
+// The src/dsp functions that write or unfilter the alpha rows do not check
+// bounds, as they are performance critical. Their callers check each buffer
+// once per batch of rows with this function: with -fbounds-safety, passing
+// 'buf' traps if 'size' bytes from 'buf' are not within its bounds. It does
+// nothing otherwise.
+static WEBP_INLINE void ALPHCheckBufferBounds(
+    const uint8_t* WEBP_COUNTED_BY(size) buf, size_t size) {
+  (void)buf;
+  (void)size;
 }
 
 //------------------------------------------------------------------------------

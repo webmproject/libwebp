@@ -802,8 +802,15 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   }
   mem += cache_size;
 
-  // alpha plane
-  dec->alpha_plane = alpha_size ? mem : NULL;
+  // 'mem' is an unsafe cursor into dec->mem. At least alpha_size bytes are
+  // reserved here ('needed' above), including when the frame buffer is reused.
+  {
+    uint8_t* WEBP_BIDI_INDEXABLE const alpha_plane =
+        alpha_size ? WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, mem, alpha_size)
+                   : NULL;
+    dec->alpha_plane_size = (size_t)alpha_size;
+    dec->alpha_plane = alpha_plane;
+  }
   mem += alpha_size;
   assert(mem <= (uint8_t*)dec->mem + dec->mem_size);
 

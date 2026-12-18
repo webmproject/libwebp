@@ -55,13 +55,11 @@ static void ALPHDelete(ALPHDecoder* const dec) {
 // Returns VP8_STATUS_OK on success, the reason for the failure otherwise
 // (data too short, invalid compression method or filter, error in the
 // lossless header data, etc.).
-WEBP_NODISCARD static VP8StatusCode ALPHInit(ALPHDecoder* const dec,
-                                             const uint8_t* data,
-                                             size_t data_size,
-                                             const VP8Io* const src_io,
-                                             uint8_t* output) {
+WEBP_NODISCARD static VP8StatusCode ALPHInit(
+    ALPHDecoder* const dec, const uint8_t* WEBP_COUNTED_BY(data_size) data,
+    size_t data_size, const VP8Io* const src_io,
+    uint8_t* WEBP_BIDI_INDEXABLE output) {
   VP8StatusCode status;
-  const uint8_t* const alpha_data = data + ALPHA_HEADER_LEN;
   int rsrv;
   VP8Io* const io = &dec->io;
 
@@ -113,13 +111,8 @@ WEBP_NODISCARD static VP8StatusCode ALPHInit(ALPHDecoder* const dec,
                    : VP8_STATUS_BITSTREAM_ERROR;
     } else {
       assert(dec->method == ALPHA_LOSSLESS_COMPRESSION);
-      {
-        const uint8_t* WEBP_BIDI_INDEXABLE const bounded_alpha_data =
-            WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, alpha_data,
-                                             alpha_data_size);
-        status =
-            VP8LDecodeAlphaHeader(dec, bounded_alpha_data, alpha_data_size);
-      }
+      status =
+          VP8LDecodeAlphaHeader(dec, data + ALPHA_HEADER_LEN, alpha_data_size);
     }
   }
 
@@ -185,15 +178,18 @@ WEBP_NODISCARD static int ALPHDecode(VP8Decoder* const dec, int row,
   alph_dec->min_needed_row = (row > 0) ? (row - 1) : 0;
   if (alph_dec->method == ALPHA_NO_COMPRESSION) {
     int y;
-    const uint8_t* prev_line;
-    const uint8_t* deltas =
+    const uint8_t* WEBP_BIDI_INDEXABLE prev_line;
+    const uint8_t* WEBP_BIDI_INDEXABLE deltas =
         dec->alpha_data + ALPHA_HEADER_LEN + (ptrdiff_t)row * width;
-    uint8_t* dst;
+    uint8_t* WEBP_BIDI_INDEXABLE dst;
     WebPShiftAlphaWindow(alph_dec, row, row + num_rows);
     prev_line = alph_dec->prev_line;
     dst = dec->alpha_plane + GetAlphaWindowRowOffset(alph_dec, row);
     assert(deltas <= &dec->alpha_data[dec->alpha_data_size]);
     assert(WebPUnfilters[alph_dec->filter] != NULL);
+    ALPHCheckBufferBounds(deltas, (size_t)num_rows * width);
+    ALPHCheckBufferBounds(dst, (size_t)num_rows * width);
+    if (prev_line != NULL) ALPHCheckBufferBounds(prev_line, width);
     for (y = 0; y < num_rows; ++y) {
       WebPUnfilters[alph_dec->filter](prev_line, deltas, dst, width);
       prev_line = dst;
@@ -223,6 +219,7 @@ WEBP_NODISCARD static int ALPHDecode(VP8Decoder* const dec, int row,
 void WebPDeallocateAlphaMemory(VP8Decoder* const dec) {
   assert(dec != NULL);
   dec->alpha_plane = NULL;
+  dec->alpha_plane_size = 0;
   ALPHDelete(dec->alph_dec);
   dec->alph_dec = NULL;
 }

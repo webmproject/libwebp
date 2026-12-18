@@ -1098,11 +1098,14 @@ static int Is8bOptimizable(const VP8LMetadata* const hdr) {
 }
 
 static void AlphaApplyFilter(ALPHDecoder* const alph_dec, int first_row,
-                             int last_row, uint8_t* out, int stride) {
+                             int last_row, uint8_t* WEBP_BIDI_INDEXABLE out,
+                             int stride) {
   if (alph_dec->filter != WEBP_FILTER_NONE) {
     int y;
-    const uint8_t* prev_line = alph_dec->prev_line;
+    const uint8_t* WEBP_BIDI_INDEXABLE prev_line = alph_dec->prev_line;
     assert(WebPUnfilters[alph_dec->filter] != NULL);
+    // 'out' was checked by the caller before the rows were written.
+    if (prev_line != NULL) ALPHCheckBufferBounds(prev_line, stride);
     for (y = first_row; y < last_row; ++y) {
       WebPUnfilters[alph_dec->filter](prev_line, out, out, stride);
       prev_line = out;
@@ -1124,13 +1127,14 @@ static void ExtractPalettedAlphaRows(VP8LDecoder* const dec, int last_row) {
   if (last_row > first_row) {
     // Special method for paletted alpha data. We only process the cropped area.
     const int width = dec->io->width;
-    uint8_t* const out =
+    uint8_t* WEBP_BIDI_INDEXABLE const out =
         alph_dec->output + GetAlphaWindowRowOffset(alph_dec, first_row);
     const uint8_t* const in =
         (uint8_t*)dec->pixels + GetWindowRowOffset(dec, first_row);
     VP8LTransform* const transform = &dec->transforms[0];
     assert(dec->next_transform == 1);
     assert(transform->type == COLOR_INDEXING_TRANSFORM);
+    ALPHCheckBufferBounds(out, (size_t)(last_row - first_row) * width);
     VP8LColorIndexInverseTransformAlpha(transform, first_row, last_row, in,
                                         out);
     AlphaApplyFilter(alph_dec, first_row, last_row, out, width);
@@ -2057,14 +2061,15 @@ static void ExtractAlphaRows(VP8LDecoder* const dec, int last_row,
         (num_rows > NUM_ARGB_CACHE_ROWS) ? NUM_ARGB_CACHE_ROWS : num_rows;
     // Extract alpha (which is stored in the green plane).
     ALPHDecoder* const alph_dec = (ALPHDecoder*)dec->io->opaque;
-    uint8_t* const output = alph_dec->output;
+    uint8_t* WEBP_BIDI_INDEXABLE const output = alph_dec->output;
     const int width = dec->io->width;  // the final width (!= dec->width)
     const int cache_pixs = width * num_rows_to_process;
-    uint8_t* dst;
+    uint8_t* WEBP_BIDI_INDEXABLE dst;
     const uint32_t* const src = dec->argb_cache;
     WebPShiftAlphaWindow(alph_dec, cur_row, cur_row + num_rows_to_process);
     dst = output + GetAlphaWindowRowOffset(alph_dec, cur_row);
     ApplyInverseTransforms(dec, cur_row, num_rows_to_process, in);
+    ALPHCheckBufferBounds(dst, (size_t)cache_pixs);
     WebPExtractGreen(src, dst, cache_pixs);
     AlphaApplyFilter(alph_dec, cur_row, cur_row + num_rows_to_process, dst,
                      width);
