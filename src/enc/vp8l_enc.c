@@ -917,10 +917,11 @@ Error:
 WEBP_NODISCARD static int EncodeImageInternal(
     VP8LBitWriter* const bw, const uint32_t* const argb,
     VP8LHashChain* const hash_chain, VP8LBackwardRefs refs_array[4], int width,
-    int height, int quality, int low_effort, const CrunchConfig* const config,
+    int height, int quality, int method, const CrunchConfig* const config,
     int* cache_bits, int histogram_bits_in, size_t init_byte_position,
     int* const hdr_size, int* const data_size, const WebPPicture* const pic,
     int percent_range, int* const percent) {
+  const int low_effort = (method == 0);
   const uint32_t histogram_image_xysize =
       VP8LSubSampleSize(width, histogram_bits_in) *
       VP8LSubSampleSize(height, histogram_bits_in);
@@ -1039,7 +1040,7 @@ WEBP_NODISCARD static int EncodeImageInternal(
       i_percent_range = i_remaining_percent / 3;
       i_remaining_percent -= i_percent_range;
       if (!VP8LGetHistoImageSymbols(
-              width, height, &refs_array[i_cache], quality, low_effort,
+              width, height, &refs_array[i_cache], quality, method,
               histogram_bits, cache_bits_tmp, &histogram_image, histogram_argb,
               pic, i_percent_range, percent)) {
         goto Error;
@@ -1745,9 +1746,9 @@ WEBP_NODISCARD static int EncodeStreamHook(void* input, void* data2) {
     // Encode and write the transformed image.
     if (!EncodeImageInternal(
             bw, enc->argb, &enc->hash_chain, enc->refs, enc->current_width,
-            height, quality, low_effort, &crunch_configs[idx], &enc->cache_bits,
-            enc->histo_bits, byte_position, &hdr_size, &data_size, picture,
-            remaining_percent, &percent)) {
+            height, quality, config->method, &crunch_configs[idx],
+            &enc->cache_bits, enc->histo_bits, byte_position, &hdr_size,
+            &data_size, picture, remaining_percent, &percent)) {
       goto Error;
     }
 

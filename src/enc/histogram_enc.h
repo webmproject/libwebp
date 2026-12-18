@@ -109,7 +109,7 @@ static WEBP_INLINE int VP8LHistogramNumCodes(int palette_code_bits) {
 // Returns false in case of error (stored in pic->error_code).
 WEBP_NODISCARD int VP8LGetHistoImageSymbols(
     int xsize, int ysize, const VP8LBackwardRefs* const refs, int quality,
-    int low_effort, int histogram_bits, int cache_bits,
+    int method, int histogram_bits, int cache_bits,
     VP8LHistogramSet** const image_histo_out, uint32_t* const histogram_symbols,
     const WebPPicture* const pic, int percent_range, int* const percent);
 

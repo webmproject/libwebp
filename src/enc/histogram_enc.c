@@ -1147,11 +1147,12 @@ static int32_t GetCombineCostFactor(int histo_size, int quality) {
 
 int VP8LGetHistoImageSymbols(int xsize, int ysize,
                              const VP8LBackwardRefs* const refs, int quality,
-                             int low_effort, int histogram_bits, int cache_bits,
+                             int method, int histogram_bits, int cache_bits,
                              VP8LHistogramSet** const image_histo_out,
                              uint32_t* const histogram_symbols,
                              const WebPPicture* const pic, int percent_range,
                              int* const percent) {
+  const int low_effort = (method == 0);
   const int histo_xsize =
       histogram_bits ? VP8LSubSampleSize(xsize, histogram_bits) : 1;
   const int histo_ysize =
