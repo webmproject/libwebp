@@ -672,18 +672,19 @@ void VP8InitScanline(VP8Decoder* const dec) {
 }
 
 WEBP_NODISCARD static int ParseFrame(VP8Decoder* const dec, VP8Io* io) {
+  const char* err_msg = NULL;
   for (dec->mb_y = 0; dec->mb_y < dec->br_mb_y; ++dec->mb_y) {
     // Parse bitstream for this row.
     VP8BitReader* const token_br =
         &dec->parts[dec->mb_y & dec->num_parts_minus_one];
     if (!VP8ParseIntraModeRow(&dec->br, dec)) {
-      return VP8SetError(dec, VP8_STATUS_NOT_ENOUGH_DATA,
-                         "Premature end-of-partition0 encountered.");
+      err_msg = "Premature end-of-partition0 encountered.";
+      goto error;
     }
     for (; dec->mb_x < dec->mb_w; ++dec->mb_x) {
       if (!VP8DecodeMB(dec, token_br)) {
-        return VP8SetError(dec, VP8_STATUS_NOT_ENOUGH_DATA,
-                           "Premature end-of-file encountered.");
+        err_msg = "Premature end-of-file encountered.";
+        goto error;
       }
     }
     VP8InitScanline(dec);  // Prepare for next scanline
@@ -693,11 +694,15 @@ WEBP_NODISCARD static int ParseFrame(VP8Decoder* const dec, VP8Io* io) {
       return VP8SetError(dec, VP8_STATUS_USER_ABORT, "Output aborted.");
     }
   }
+error:
   if (dec->mt_method > 0) {
     // Collect the last row's put(), which may have aborted.
     if (!WebPGetWorkerInterface()->Sync(&dec->worker)) {
       return VP8SetError(dec, VP8_STATUS_USER_ABORT, "Output aborted.");
     }
+  }
+  if (err_msg != NULL) {
+    return VP8SetError(dec, VP8_STATUS_NOT_ENOUGH_DATA, err_msg);
   }
 
   return 1;

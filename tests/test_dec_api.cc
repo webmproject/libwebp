@@ -13,12 +13,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "src/webp/decode.h"
+#include "src/webp/encode.h"
 #include "src/webp/types.h"
 
 //-----------------------------------------------------------------------------
@@ -185,6 +187,327 @@ TEST(SimpleApi, ManyHuffmanGroupsUsedOutOfOrder) {
     }
   }
   EXPECT_EQ(num_wrong_pixels, 0);
+}
+
+void WriteLE32(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>(v);
+  dst[1] = static_cast<uint8_t>(v >> 8);
+  dst[2] = static_cast<uint8_t>(v >> 16);
+  dst[3] = static_cast<uint8_t>(v >> 24);
+}
+
+uint32_t ReadLE32(const uint8_t* src) {
+  return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
+         (static_cast<uint32_t>(src[2]) << 16) |
+         (static_cast<uint32_t>(src[3]) << 24);
+}
+
+void MakeTruncatedSimpleWebP(const uint8_t* raw, size_t sz, size_t cut_bytes,
+                             std::vector<uint8_t>* out) {
+  ASSERT_GT(sz, 20u + cut_bytes);
+  const size_t chunk_sz = (sz - 20) - cut_bytes;
+  out->assign(raw, raw + 20 + chunk_sz);
+  if (chunk_sz & 1) {
+    out->push_back(0);
+  }
+  WriteLE32(out->data() + 4, static_cast<uint32_t>(out->size() - 8));
+  WriteLE32(out->data() + 16, static_cast<uint32_t>(chunk_sz));
+}
+
+void MakeTruncatedLossyVP8(int width, int height, size_t cut_bytes,
+                           std::vector<uint8_t>* out) {
+  std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) {
+    rgb[i] = static_cast<uint8_t>((i * 73 + (i / 3) * 19) ^ (i >> 2));
+  }
+  uint8_t* raw = nullptr;
+  const size_t sz =
+      WebPEncodeRGB(rgb.data(), width, height, width * 3, 90.f, &raw);
+  ASSERT_NE(raw, nullptr);
+  MakeTruncatedSimpleWebP(raw, sz, cut_bytes, out);
+  WebPFree(raw);
+}
+
+void MakeTruncatedLosslessVP8L(int width, int height, size_t cut_bytes,
+                               std::vector<uint8_t>* out) {
+  std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+  for (size_t i = 0; i < rgba.size(); ++i) {
+    rgba[i] = static_cast<uint8_t>((i * 59 + (i / 4) * 31) ^ (i >> 1));
+  }
+  uint8_t* raw = nullptr;
+  const size_t sz =
+      WebPEncodeLosslessRGBA(rgba.data(), width, height, width * 4, &raw);
+  ASSERT_NE(raw, nullptr);
+  MakeTruncatedSimpleWebP(raw, sz, cut_bytes, out);
+  WebPFree(raw);
+}
+
+TEST(WebPDec, DecodeIntoRestoresExternalFlipBufferOnFailure) {
+  // 16x4 truncated lossy VP8 passes VP8GetHeaders() and WebPAllocateDecBuffer()
+  // (which flips the external buffer), then fails inside VP8Decode().
+  std::vector<uint8_t> bad4;
+  ASSERT_NO_FATAL_FAILURE(MakeTruncatedLossyVP8(16, 4, /*cut_bytes=*/4, &bad4));
+
+  std::vector<uint8_t> img8(16 * 8 * 4, 0xbb);
+  uint8_t* raw8 = nullptr;
+  const size_t sz8 = WebPEncodeLosslessRGBA(img8.data(), 16, 8, 64, &raw8);
+  ASSERT_GT(sz8, 0u);
+  std::vector<uint8_t> webp8(raw8, raw8 + sz8);
+  WebPFree(raw8);
+
+  // Guarded backing storage: 512 canary bytes before base, 512 bytes for image.
+  std::vector<uint8_t> backing(1024, 0x55);
+  uint8_t* const base = backing.data() + 512;
+
+  WebPDecoderConfig cfg;
+  ASSERT_TRUE(WebPInitDecoderConfig(&cfg));
+  cfg.output.colorspace = MODE_RGBA;
+  cfg.output.is_external_memory = 1;
+  cfg.output.u.RGBA.rgba = base;
+  cfg.output.u.RGBA.stride = 64;
+  cfg.output.u.RGBA.size = 512;
+  cfg.options.flip = 1;
+
+  const VP8StatusCode st1 = WebPDecode(bad4.data(), bad4.size(), &cfg);
+  ASSERT_NE(st1, VP8_STATUS_OK);
+  // External buffer pointer and stride must be restored to caller values.
+  EXPECT_EQ(cfg.output.u.RGBA.rgba, base);
+  EXPECT_EQ(cfg.output.u.RGBA.stride, 64);
+
+  // Reusing the buffer for a taller image (H2=8 > H1=4) must not underflow.
+  cfg.options.flip = 0;
+  EXPECT_EQ(WebPDecode(webp8.data(), webp8.size(), &cfg), VP8_STATUS_OK);
+  for (size_t i = 0; i < 512; ++i) {
+    ASSERT_EQ(backing[i], 0x55) << "Buffer underflow at canary byte " << i;
+  }
+}
+
+TEST(WebPDec, DecodeIntoRestoresExternalFlipBufferOnLosslessFailure) {
+  // Truncated VP8L passes VP8LDecodeHeader() and WebPAllocateDecBuffer()
+  // (which flips the external buffer), then fails inside VP8LDecodeImage().
+  std::vector<uint8_t> bad_vp8l;
+  ASSERT_NO_FATAL_FAILURE(
+      MakeTruncatedLosslessVP8L(16, 8, /*cut_bytes=*/16, &bad_vp8l));
+
+  std::vector<uint8_t> out(16 * 8 * 4, 0x55);
+  WebPDecoderConfig cfg;
+  ASSERT_TRUE(WebPInitDecoderConfig(&cfg));
+  cfg.output.colorspace = MODE_RGBA;
+  cfg.output.is_external_memory = 1;
+  cfg.output.u.RGBA.rgba = out.data();
+  cfg.output.u.RGBA.stride = 64;
+  cfg.output.u.RGBA.size = out.size();
+  cfg.options.flip = 1;
+
+  EXPECT_EQ(WebPDecode(bad_vp8l.data(), bad_vp8l.size(), &cfg),
+            VP8_STATUS_BITSTREAM_ERROR);
+  EXPECT_EQ(cfg.output.u.RGBA.rgba, out.data());
+  EXPECT_EQ(cfg.output.u.RGBA.stride, 64);
+}
+
+TEST(WebPDec, DecodeIntoDoesNotFlipExternalBufferWhenAllocateFails) {
+  // Undersized external buffer fails inside WebPAllocateDecBuffer() before
+  // flipping; DecodeInto() must leave the caller's pointer and stride intact.
+  std::vector<uint8_t> rgba(16 * 4 * 4, 0xaa);
+  uint8_t* raw_lossy = nullptr;
+  const size_t sz_lossy =
+      WebPEncodeRGBA(rgba.data(), 16, 4, 64, 80.f, &raw_lossy);
+  ASSERT_GT(sz_lossy, 0u);
+  uint8_t* raw_lossless = nullptr;
+  const size_t sz_lossless =
+      WebPEncodeLosslessRGBA(rgba.data(), 16, 4, 64, &raw_lossless);
+  ASSERT_GT(sz_lossless, 0u);
+
+  std::vector<uint8_t> small_out(64, 0x33);
+  struct EncodedInput {
+    const uint8_t* data;
+    size_t size;
+  };
+  const std::array<EncodedInput, 2> inputs = {
+      {{raw_lossy, sz_lossy}, {raw_lossless, sz_lossless}}};
+  for (const auto& input : inputs) {
+    WebPDecoderConfig cfg;
+    ASSERT_TRUE(WebPInitDecoderConfig(&cfg));
+    cfg.output.colorspace = MODE_RGBA;
+    cfg.output.is_external_memory = 1;
+    cfg.output.u.RGBA.rgba = small_out.data();
+    cfg.output.u.RGBA.stride = 64;
+    cfg.output.u.RGBA.size = small_out.size();  // Too small for 16x4 RGBA.
+    cfg.options.flip = 1;
+
+    EXPECT_EQ(WebPDecode(input.data, input.size, &cfg),
+              VP8_STATUS_INVALID_PARAM);
+    EXPECT_EQ(cfg.output.u.RGBA.rgba, small_out.data());
+    EXPECT_EQ(cfg.output.u.RGBA.stride, 64);
+  }
+
+  WebPFree(raw_lossy);
+  WebPFree(raw_lossless);
+}
+
+TEST(WebPDec, DecodeIntoRestoresExternalYuvFlipBufferOnFailure) {
+  std::vector<uint8_t> bad4;
+  ASSERT_NO_FATAL_FAILURE(MakeTruncatedLossyVP8(16, 4, /*cut_bytes=*/4, &bad4));
+
+  std::vector<uint8_t> y_buf(16 * 8, 0x11);
+  std::vector<uint8_t> u_buf(8 * 4, 0x22);
+  std::vector<uint8_t> v_buf(8 * 4, 0x33);
+  std::vector<uint8_t> a_buf(16 * 8, 0x44);
+
+  WebPDecoderConfig cfg;
+  ASSERT_TRUE(WebPInitDecoderConfig(&cfg));
+  cfg.output.colorspace = MODE_YUVA;
+  cfg.output.is_external_memory = 1;
+  cfg.output.u.YUVA.y = y_buf.data();
+  cfg.output.u.YUVA.u = u_buf.data();
+  cfg.output.u.YUVA.v = v_buf.data();
+  cfg.output.u.YUVA.a = a_buf.data();
+  cfg.output.u.YUVA.y_stride = 16;
+  cfg.output.u.YUVA.u_stride = 8;
+  cfg.output.u.YUVA.v_stride = 8;
+  cfg.output.u.YUVA.a_stride = 16;
+  cfg.output.u.YUVA.y_size = y_buf.size();
+  cfg.output.u.YUVA.u_size = u_buf.size();
+  cfg.output.u.YUVA.v_size = v_buf.size();
+  cfg.output.u.YUVA.a_size = a_buf.size();
+  cfg.options.flip = 1;
+
+  EXPECT_NE(WebPDecode(bad4.data(), bad4.size(), &cfg), VP8_STATUS_OK);
+  EXPECT_EQ(cfg.output.u.YUVA.y, y_buf.data());
+  EXPECT_EQ(cfg.output.u.YUVA.u, u_buf.data());
+  EXPECT_EQ(cfg.output.u.YUVA.v, v_buf.data());
+  EXPECT_EQ(cfg.output.u.YUVA.a, a_buf.data());
+  EXPECT_EQ(cfg.output.u.YUVA.y_stride, 16);
+  EXPECT_EQ(cfg.output.u.YUVA.u_stride, 8);
+  EXPECT_EQ(cfg.output.u.YUVA.v_stride, 8);
+  EXPECT_EQ(cfg.output.u.YUVA.a_stride, 16);
+}
+
+TEST(WebPDec, ThreadedLossyTruncatedWithAlphaNoRaceOrCrash) {
+  // >=512px wide lossy + alpha image exercises mt_method=2 (worker thread
+  // running FinishRow + VP8DecompressAlphaRows while main thread hits EOF in
+  // ParseFrame).
+  const int w = 512;
+  const int h = 64;
+  std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+  for (size_t i = 0; i < rgba.size(); ++i) {
+    rgba[i] = static_cast<uint8_t>((i * 41 + (i / 4) * 17 + 7) & 0xff);
+  }
+  uint8_t* raw = nullptr;
+  const size_t sz = WebPEncodeRGBA(rgba.data(), w, h, w * 4, 70.f, &raw);
+  ASSERT_NE(raw, nullptr);
+  ASSERT_GT(sz, 128u);
+
+  // Locate the trailing "VP8 " chunk inside the extended WebP container
+  // (RIFF + VP8X + ALPH + VP8 ) so we can truncate its payload while keeping
+  // the RIFF and VP8 chunk sizes consistent for ParseRIFF().
+  size_t vp8_off = 0;
+  uint32_t vp8_sz = 0;
+  size_t alph_off = 0;
+  uint32_t alph_sz = 0;
+  for (size_t pos = 12; pos + 8 <= sz;) {
+    const uint32_t csz = ReadLE32(raw + pos + 4);
+    if (raw[pos] == 'V' && raw[pos + 1] == 'P' && raw[pos + 2] == '8' &&
+        raw[pos + 3] == ' ') {
+      vp8_off = pos;
+      vp8_sz = csz;
+      break;
+    }
+    if (raw[pos] == 'A' && raw[pos + 1] == 'L' && raw[pos + 2] == 'P' &&
+        raw[pos + 3] == 'H') {
+      alph_off = pos;
+      alph_sz = csz;
+    }
+    pos += 8 + csz + (csz & 1);
+  }
+  ASSERT_GT(vp8_off, 12u);
+  ASSERT_GT(vp8_sz, 64u);
+  ASSERT_GT(alph_off, 12u);
+  ASSERT_GT(alph_sz, 16u);
+
+  // Truncate near the tail of the VP8 chunk so earlier macroblock rows
+  // complete and launch the MT worker thread (mt_method=2) before ParseFrame()
+  // hits premature EOF on a subsequent row.
+  for (int iter = 0; iter < 8; ++iter) {
+    const uint32_t cut = 16u + static_cast<uint32_t>(iter * 32);
+    if (cut + 64u >= vp8_sz) break;
+    const uint32_t new_vp8_sz = vp8_sz - cut;
+    std::vector<uint8_t> bad(raw, raw + vp8_off + 8 + new_vp8_sz);
+    if (new_vp8_sz & 1) {
+      bad.push_back(0);
+    }
+    WriteLE32(bad.data() + 4, static_cast<uint32_t>(bad.size() - 8));
+    WriteLE32(bad.data() + vp8_off + 4, new_vp8_sz);
+
+    // On odd iterations, also corrupt the tail of the ALPH payload so the
+    // worker thread can hit VP8SetError() concurrently with ParseFrame() EOF.
+    if ((iter & 1) != 0) {
+      bad[alph_off + 8 + alph_sz / 2] ^= 0xff;
+    }
+
+    WebPDecoderConfig cfg;
+    ASSERT_TRUE(WebPInitDecoderConfig(&cfg));
+    cfg.output.colorspace = MODE_RGBA;
+    cfg.options.use_threads = 1;
+    const VP8StatusCode st = WebPDecode(bad.data(), bad.size(), &cfg);
+    if ((iter & 1) == 0) {
+      EXPECT_EQ(st, VP8_STATUS_NOT_ENOUGH_DATA);
+    } else {
+      EXPECT_TRUE(st == VP8_STATUS_NOT_ENOUGH_DATA ||
+                  st == VP8_STATUS_BITSTREAM_ERROR ||
+                  st == VP8_STATUS_USER_ABORT);
+    }
+    WebPFreeDecBuffer(&cfg.output);
+  }
+  WebPFree(raw);
+}
+
+TEST(WebPDec, CheckDecBufferRejectsInvalidStridesAndAddressUnderflow) {
+  std::vector<uint8_t> img(4 * 4 * 4, 0xcc);
+  uint8_t* raw = nullptr;
+  const size_t sz = WebPEncodeLosslessRGBA(img.data(), 4, 4, 16, &raw);
+  ASSERT_GT(sz, 0u);
+
+  std::vector<uint8_t> out(64);
+  // INT_MIN stride must be rejected.
+  EXPECT_EQ(WebPDecodeRGBAInto(raw, sz, out.data(), out.size(),
+                               std::numeric_limits<int>::min()),
+            nullptr);
+  // Undersized stride must be rejected.
+  EXPECT_EQ(WebPDecodeRGBAInto(raw, sz, out.data(), out.size(), 12), nullptr);
+  // Negative-stride address underflow: total_bytes (64) <= buf_size (64),
+  // but ptr (16) <= row_span (3 * 16 = 48). Rejected before any write.
+  EXPECT_EQ(WebPDecodeRGBAInto(
+                raw, sz, reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(16)),
+                64, -16),
+            nullptr);
+  // Positive-stride address wraparound: total_bytes (64) <= buf_size (64),
+  // but ptr + total_bytes exceeds addressable space. Rejected before any write.
+#if defined(__aarch64__) || defined(_M_ARM64)
+  constexpr uintptr_t kAddrMax = (uintptr_t{1} << 56) - 1;
+#else
+  constexpr uintptr_t kAddrMax = std::numeric_limits<uintptr_t>::max();
+#endif
+  EXPECT_EQ(WebPDecodeRGBAInto(
+                raw, sz, reinterpret_cast<uint8_t*>(kAddrMax - 16), 64, 16),
+            nullptr);
+  // On 32-bit platforms where PTRDIFF_MAX < SIZE_MAX, verify CheckPlaneBounds()
+  // rejects row_span > WEBP_PTRDIFF_MAX even when total_bytes <= buf_size.
+  if (sizeof(ptrdiff_t) == 4) {
+    std::vector<uint8_t> img3(4 * 3 * 4, 0xdd);
+    uint8_t* raw3 = nullptr;
+    const size_t sz3 = WebPEncodeLosslessRGBA(img3.data(), 4, 3, 16, &raw3);
+    ASSERT_GT(sz3, 0u);
+    EXPECT_EQ(WebPDecodeRGBAInto(raw3, sz3, out.data(),
+                                 std::numeric_limits<size_t>::max(), 1 << 30),
+              nullptr);
+    WebPFree(raw3);
+  }
+  // Valid negative (flipped) stride must still succeed.
+  EXPECT_NE(WebPDecodeRGBAInto(raw, sz, out.data() + 3 * 16, out.size(), -16),
+            nullptr);
+
+  WebPFree(raw);
 }
 
 }  // namespace

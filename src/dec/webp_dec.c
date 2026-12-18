@@ -475,6 +475,7 @@ WEBP_NODISCARD static VP8StatusCode DecodeInto(
     const uint8_t* WEBP_COUNTED_BY(data_size) const data, size_t data_size,
     WebPDecParams* const params) {
   VP8StatusCode status;
+  int is_flipped = 0;
   VP8Io io;
   WebPHeaderStructure headers;
 
@@ -511,6 +512,7 @@ WEBP_NODISCARD static VP8StatusCode DecodeInto(
       status = WebPAllocateDecBuffer(io.width, io.height, params->options,
                                      params->output);
       if (status == VP8_STATUS_OK) {  // Decode
+        is_flipped = (params->options != NULL && params->options->flip);
         // This change must be done before calling VP8Decode()
         dec->mt_method =
             VP8GetThreadMethod(params->options, &headers, io.width, io.height);
@@ -534,6 +536,7 @@ WEBP_NODISCARD static VP8StatusCode DecodeInto(
       status = WebPAllocateDecBuffer(io.width, io.height, params->options,
                                      params->output);
       if (status == VP8_STATUS_OK) {  // Decode
+        is_flipped = (params->options != NULL && params->options->flip);
         if (!VP8LDecodeImage(dec)) {
           status = dec->status;
         }
@@ -543,13 +546,15 @@ WEBP_NODISCARD static VP8StatusCode DecodeInto(
   }
 
   if (status != VP8_STATUS_OK) {
-    WebPFreeDecBuffer(params->output);
-  } else {
-    if (params->options != NULL && params->options->flip) {
-      // This restores the original stride values if options->flip was used
-      // during the call to WebPAllocateDecBuffer above.
-      status = WebPFlipBuffer(params->output);
+    if (is_flipped && params->output->is_external_memory) {
+      // Restore caller's external buffer pointer and stride on decode failure.
+      (void)WebPFlipBuffer(params->output);
     }
+    WebPFreeDecBuffer(params->output);
+  } else if (is_flipped) {
+    // This restores the original stride values if options->flip was used
+    // during the call to WebPAllocateDecBuffer above.
+    status = WebPFlipBuffer(params->output);
   }
   return status;
 }
