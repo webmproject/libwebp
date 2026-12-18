@@ -64,8 +64,10 @@ static WEBP_INLINE void WidenLoHi16To32_AVX2(__m128i v, __m128i* lo,
     e1_out = _mm256_srai_##SUFFIX(d1_, 1);                                  \
   } while (0)
 
-static uint64_t SharpYuvUpdateY_AVX2(const uint16_t* ref, const uint16_t* src,
-                                     uint16_t* dst, int len, int bit_depth) {
+static uint64_t SharpYuvUpdateY_AVX2(const uint16_t* WEBP_RESTRICT ref,
+                                     const uint16_t* WEBP_RESTRICT src,
+                                     uint16_t* WEBP_RESTRICT dst, int len,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m256i max = _mm256_set1_epi16(max_y);
@@ -99,8 +101,9 @@ static uint64_t SharpYuvUpdateY_AVX2(const uint16_t* ref, const uint16_t* src,
   return diff;
 }
 
-static void SharpYuvUpdateRGB_AVX2(const int16_t* ref, const int16_t* src,
-                                   int16_t* dst, int len) {
+static void SharpYuvUpdateRGB_AVX2(const int16_t* WEBP_RESTRICT ref,
+                                   const int16_t* WEBP_RESTRICT src,
+                                   int16_t* WEBP_RESTRICT dst, int len) {
   int i;
   for (i = 0; i <= len - 16; i += 16) {
     const __m256i A = LOAD_256(ref + i);
@@ -117,8 +120,10 @@ static void SharpYuvUpdateRGB_AVX2(const int16_t* ref, const int16_t* src,
 }
 
 static void SharpYuvFilterRow16_AVX2(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m256i kCst8 = _mm256_set1_epi16(8);
@@ -159,8 +164,10 @@ static void SharpYuvFilterRow16_AVX2(const int16_t* A, const int16_t* B,
 // computation in 32-bit lanes to stay safe, matching
 // SharpYuvFilterRow32_SSE2/NEON.
 static void SharpYuvFilterRow32_AVX2(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m256i kCst8 = _mm256_set1_epi32(8);
@@ -193,8 +200,8 @@ static void SharpYuvFilterRow32_AVX2(const int16_t* A, const int16_t* B,
 }
 
 static void SharpYuvFilterRow_AVX2(const int16_t* A, const int16_t* B, int len,
-                                   const uint16_t* best_y, uint16_t* out,
-                                   int bit_depth) {
+                                   const uint16_t* WEBP_RESTRICT best_y,
+                                   uint16_t* WEBP_RESTRICT out, int bit_depth) {
   if (bit_depth <= 10) {
     SharpYuvFilterRow16_AVX2(A, B, len, best_y, out, bit_depth);
   } else {
@@ -255,10 +262,11 @@ static WEBP_INLINE __m128i Convert4_AVX2(__m128i R, __m128i G, __m128i B,
   return Narrow64To32_AVX2(acc);
 }
 
-static void SharpYuvConvertRowY_AVX2(const uint16_t* best_y,
-                                     const int16_t* best_uv, int width,
-                                     int uv_w, const int coeffs[4], int sfix,
-                                     int yuv_bit_depth, void* y_out) {
+static void SharpYuvConvertRowY_AVX2(const uint16_t* WEBP_RESTRICT best_y,
+                                     const int16_t* WEBP_RESTRICT best_uv,
+                                     int width, int uv_w, const int coeffs[4],
+                                     int sfix, int yuv_bit_depth,
+                                     void* WEBP_RESTRICT y_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
   const int64_t c_sum =
@@ -326,11 +334,12 @@ static void SharpYuvConvertRowY_AVX2(const uint16_t* best_y,
   }
 }
 
-static void SharpYuvConvertRowUV_AVX2(const int16_t* best_uv, int uv_w,
-                                      const int coeffs_u[4],
+static void SharpYuvConvertRowUV_AVX2(const int16_t* WEBP_RESTRICT best_uv,
+                                      int uv_w, const int coeffs_u[4],
                                       const int coeffs_v[4], int sfix,
-                                      int yuv_bit_depth, void* u_out,
-                                      void* v_out) {
+                                      int yuv_bit_depth,
+                                      void* WEBP_RESTRICT u_out,
+                                      void* WEBP_RESTRICT v_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
   const __m256i bias_u = _mm256_set1_epi64x(coeffs_u[3] + rounder);
@@ -438,8 +447,8 @@ static WEBP_INLINE __m256i SharpYuvRGBToGray8_AVX2(__m256i R, __m256i G,
   return _mm256_insertf128_si256(_mm256_castsi128_si256(y_lo), y_hi, 1);
 }
 
-static void UpdateW_AVX2(const uint16_t* src, uint16_t* dst, int w,
-                         int bit_depth,
+static void UpdateW_AVX2(const uint16_t* WEBP_RESTRICT src,
+                         uint16_t* WEBP_RESTRICT dst, int w, int bit_depth,
                          SharpYuvTransferFunctionType transfer_type,
                          const uint32_t* g2l_tab, const uint32_t* l2g_tab) {
   const int shift_right = bit_depth - SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS;
@@ -470,13 +479,15 @@ static void UpdateW_AVX2(const uint16_t* src, uint16_t* dst, int w,
   }
 }
 
-static void SharpYuvUpdateW709_AVX2(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateW709_AVX2(const uint16_t* WEBP_RESTRICT src,
+                                    uint16_t* WEBP_RESTRICT dst, int w,
                                     int bit_depth) {
   UpdateW_AVX2(src, dst, w, bit_depth, kSharpYuvTransferFunctionBt709,
                kSharpYuvGammaToLinearTabS, kSharpYuvLinearToGammaTabS);
 }
 
-static void SharpYuvUpdateWSrgb_AVX2(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateWSrgb_AVX2(const uint16_t* WEBP_RESTRICT src,
+                                     uint16_t* WEBP_RESTRICT dst, int w,
                                      int bit_depth) {
   UpdateW_AVX2(src, dst, w, bit_depth, kSharpYuvTransferFunctionSrgb,
                kSharpYuvGammaToLinearTabSrgb, kSharpYuvLinearToGammaTabSrgb);
@@ -519,8 +530,10 @@ static WEBP_INLINE __m128i ScaleDown8_AVX2(const uint16_t* p1,
   }
 }
 
-static void UpdateChroma_AVX2(const uint16_t* src1, const uint16_t* src2,
-                              int16_t* dst, int uv_w, int bit_depth,
+static void UpdateChroma_AVX2(const uint16_t* WEBP_RESTRICT src1,
+                              const uint16_t* WEBP_RESTRICT src2,
+                              int16_t* WEBP_RESTRICT dst, int uv_w,
+                              int bit_depth,
                               SharpYuvTransferFunctionType transfer_type,
                               const uint32_t* g2l_tab,
                               const uint32_t* l2g_tab) {
@@ -574,17 +587,19 @@ static void UpdateChroma_AVX2(const uint16_t* src1, const uint16_t* src2,
   }
 }
 
-static void SharpYuvUpdateChroma709_AVX2(const uint16_t* src1,
-                                         const uint16_t* src2, int16_t* dst,
-                                         int uv_w, int bit_depth) {
+static void SharpYuvUpdateChroma709_AVX2(const uint16_t* WEBP_RESTRICT src1,
+                                         const uint16_t* WEBP_RESTRICT src2,
+                                         int16_t* WEBP_RESTRICT dst, int uv_w,
+                                         int bit_depth) {
   UpdateChroma_AVX2(src1, src2, dst, uv_w, bit_depth,
                     kSharpYuvTransferFunctionBt709, kSharpYuvGammaToLinearTabS,
                     kSharpYuvLinearToGammaTabS);
 }
 
-static void SharpYuvUpdateChromaSrgb_AVX2(const uint16_t* src1,
-                                          const uint16_t* src2, int16_t* dst,
-                                          int uv_w, int bit_depth) {
+static void SharpYuvUpdateChromaSrgb_AVX2(const uint16_t* WEBP_RESTRICT src1,
+                                          const uint16_t* WEBP_RESTRICT src2,
+                                          int16_t* WEBP_RESTRICT dst, int uv_w,
+                                          int bit_depth) {
   UpdateChroma_AVX2(
       src1, src2, dst, uv_w, bit_depth, kSharpYuvTransferFunctionSrgb,
       kSharpYuvGammaToLinearTabSrgb, kSharpYuvLinearToGammaTabSrgb);

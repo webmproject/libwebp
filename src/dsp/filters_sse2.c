@@ -245,6 +245,7 @@ static void VerticalUnfilter_SSE2(const uint8_t* prev, const uint8_t* in,
       _mm_storeu_si128((__m128i*)&out[i + 0], C0);
       _mm_storeu_si128((__m128i*)&out[i + 16], C1);
     }
+    WEBP_NO_VECTORIZE
     for (; i < width; ++i) out[i] = (uint8_t)(in[i] + prev[i]);
   }
 }

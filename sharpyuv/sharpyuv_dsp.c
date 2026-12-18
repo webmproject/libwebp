@@ -27,8 +27,10 @@
 //-----------------------------------------------------------------------------
 
 #if !WEBP_NEON_OMIT_C_CODE
-static uint64_t SharpYuvUpdateY_C(const uint16_t* ref, const uint16_t* src,
-                                  uint16_t* dst, int len, int bit_depth) {
+static uint64_t SharpYuvUpdateY_C(const uint16_t* WEBP_RESTRICT ref,
+                                  const uint16_t* WEBP_RESTRICT src,
+                                  uint16_t* WEBP_RESTRICT dst, int len,
+                                  int bit_depth) {
   uint64_t diff = 0;
   int i;
   const int max_y = (1 << bit_depth) - 1;
@@ -41,8 +43,9 @@ static uint64_t SharpYuvUpdateY_C(const uint16_t* ref, const uint16_t* src,
   return diff;
 }
 
-static void SharpYuvUpdateRGB_C(const int16_t* ref, const int16_t* src,
-                                int16_t* dst, int len) {
+static void SharpYuvUpdateRGB_C(const int16_t* WEBP_RESTRICT ref,
+                                const int16_t* WEBP_RESTRICT src,
+                                int16_t* WEBP_RESTRICT dst, int len) {
   int i;
   for (i = 0; i < len; ++i) {
     const int diff_uv = ref[i] - src[i];
@@ -51,8 +54,8 @@ static void SharpYuvUpdateRGB_C(const int16_t* ref, const int16_t* src,
 }
 
 static void SharpYuvFilterRow_C(const int16_t* A, const int16_t* B, int len,
-                                const uint16_t* best_y, uint16_t* out,
-                                int bit_depth) {
+                                const uint16_t* WEBP_RESTRICT best_y,
+                                uint16_t* WEBP_RESTRICT out, int bit_depth) {
   int i;
   const int max_y = (1 << bit_depth) - 1;
   for (i = 0; i < len; ++i, ++A, ++B) {
@@ -63,10 +66,11 @@ static void SharpYuvFilterRow_C(const int16_t* A, const int16_t* B, int len,
   }
 }
 
-static void SharpYuvConvertRowY_C(const uint16_t* best_y,
-                                  const int16_t* best_uv, int width, int uv_w,
-                                  const int coeffs[4], int sfix,
-                                  int yuv_bit_depth, void* y_out) {
+static void SharpYuvConvertRowY_C(const uint16_t* WEBP_RESTRICT best_y,
+                                  const int16_t* WEBP_RESTRICT best_uv,
+                                  int width, int uv_w, const int coeffs[4],
+                                  int sfix, int yuv_bit_depth,
+                                  void* WEBP_RESTRICT y_out) {
   const int yuv_max = (1 << yuv_bit_depth) - 1;
   const size_t uv_w_size = (size_t)uv_w;
   int i;
@@ -85,10 +89,11 @@ static void SharpYuvConvertRowY_C(const uint16_t* best_y,
   }
 }
 
-static void SharpYuvConvertRowUV_C(const int16_t* best_uv, int uv_w,
-                                   const int coeffs_u[4], const int coeffs_v[4],
-                                   int sfix, int yuv_bit_depth, void* u_out,
-                                   void* v_out) {
+static void SharpYuvConvertRowUV_C(const int16_t* WEBP_RESTRICT best_uv,
+                                   int uv_w, const int coeffs_u[4],
+                                   const int coeffs_v[4], int sfix,
+                                   int yuv_bit_depth, void* WEBP_RESTRICT u_out,
+                                   void* WEBP_RESTRICT v_out) {
   const int yuv_max = (1 << yuv_bit_depth) - 1;
   const size_t uv_w_size = (size_t)uv_w;
   int i;
@@ -110,7 +115,8 @@ static void SharpYuvConvertRowUV_C(const int16_t* best_uv, int uv_w,
 
 // Fast paths for the BT.709 and sRGB transfer functions, used by
 // UpdateW/UpdateChroma in sharpyuv.c.
-static void UpdateW_C(const uint16_t* src, uint16_t* dst, int w, int bit_depth,
+static void UpdateW_C(const uint16_t* WEBP_RESTRICT src,
+                      uint16_t* WEBP_RESTRICT dst, int w, int bit_depth,
                       SharpYuvTransferFunctionType transfer_type) {
   const size_t w_size = (size_t)w;
   int i = 0;
@@ -137,8 +143,9 @@ static uint32_t ScaleDown_C(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
                                transfer_type);
 }
 
-static void UpdateChroma_C(const uint16_t* src1, const uint16_t* src2,
-                           int16_t* dst, int uv_w, int bit_depth,
+static void UpdateChroma_C(const uint16_t* WEBP_RESTRICT src1,
+                           const uint16_t* WEBP_RESTRICT src2,
+                           int16_t* WEBP_RESTRICT dst, int uv_w, int bit_depth,
                            SharpYuvTransferFunctionType transfer_type) {
   const size_t uv_w_size = (size_t)uv_w;
   int i = 0;
@@ -165,26 +172,30 @@ static void UpdateChroma_C(const uint16_t* src1, const uint16_t* src2,
   } while (++i < uv_w);
 }
 
-static void SharpYuvUpdateW709_C(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateW709_C(const uint16_t* WEBP_RESTRICT src,
+                                 uint16_t* WEBP_RESTRICT dst, int w,
                                  int bit_depth) {
   UpdateW_C(src, dst, w, bit_depth, kSharpYuvTransferFunctionBt709);
 }
 
-static void SharpYuvUpdateChroma709_C(const uint16_t* src1,
-                                      const uint16_t* src2, int16_t* dst,
-                                      int uv_w, int bit_depth) {
+static void SharpYuvUpdateChroma709_C(const uint16_t* WEBP_RESTRICT src1,
+                                      const uint16_t* WEBP_RESTRICT src2,
+                                      int16_t* WEBP_RESTRICT dst, int uv_w,
+                                      int bit_depth) {
   UpdateChroma_C(src1, src2, dst, uv_w, bit_depth,
                  kSharpYuvTransferFunctionBt709);
 }
 
-static void SharpYuvUpdateWSrgb_C(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateWSrgb_C(const uint16_t* WEBP_RESTRICT src,
+                                  uint16_t* WEBP_RESTRICT dst, int w,
                                   int bit_depth) {
   UpdateW_C(src, dst, w, bit_depth, kSharpYuvTransferFunctionSrgb);
 }
 
-static void SharpYuvUpdateChromaSrgb_C(const uint16_t* src1,
-                                       const uint16_t* src2, int16_t* dst,
-                                       int uv_w, int bit_depth) {
+static void SharpYuvUpdateChromaSrgb_C(const uint16_t* WEBP_RESTRICT src1,
+                                       const uint16_t* WEBP_RESTRICT src2,
+                                       int16_t* WEBP_RESTRICT dst, int uv_w,
+                                       int bit_depth) {
   UpdateChroma_C(src1, src2, dst, uv_w, bit_depth,
                  kSharpYuvTransferFunctionSrgb);
 }
@@ -192,27 +203,37 @@ static void SharpYuvUpdateChromaSrgb_C(const uint16_t* src1,
 
 //-----------------------------------------------------------------------------
 
-uint64_t (*SharpYuvUpdateY)(const uint16_t* src, const uint16_t* ref,
-                            uint16_t* dst, int len, int bit_depth);
-void (*SharpYuvUpdateRGB)(const int16_t* src, const int16_t* ref, int16_t* dst,
-                          int len);
-void (*SharpYuvFilterRow)(const int16_t* A, const int16_t* B, int len,
-                          const uint16_t* best_y, uint16_t* out, int bit_depth);
-void (*SharpYuvConvertRowY)(const uint16_t* best_y, const int16_t* best_uv,
-                            int width, int uv_w, const int coeffs[4], int sfix,
-                            int yuv_bit_depth, void* y_out);
-void (*SharpYuvConvertRowUV)(const int16_t* best_uv, int uv_w,
-                             const int coeffs_u[4], const int coeffs_v[4],
-                             int sfix, int yuv_bit_depth, void* u_out,
-                             void* v_out);
-void (*SharpYuvUpdateW709)(const uint16_t* src, uint16_t* dst, int w,
-                           int bit_depth);
-void (*SharpYuvUpdateChroma709)(const uint16_t* src1, const uint16_t* src2,
-                                int16_t* dst, int uv_w, int bit_depth);
-void (*SharpYuvUpdateWSrgb)(const uint16_t* src, uint16_t* dst, int w,
+uint64_t (*SharpYuvUpdateY)(const uint16_t* WEBP_RESTRICT src,
+                            const uint16_t* WEBP_RESTRICT ref,
+                            uint16_t* WEBP_RESTRICT dst, int len,
                             int bit_depth);
-void (*SharpYuvUpdateChromaSrgb)(const uint16_t* src1, const uint16_t* src2,
-                                 int16_t* dst, int uv_w, int bit_depth);
+void (*SharpYuvUpdateRGB)(const int16_t* WEBP_RESTRICT src,
+                          const int16_t* WEBP_RESTRICT ref,
+                          int16_t* WEBP_RESTRICT dst, int len);
+void (*SharpYuvFilterRow)(const int16_t* A, const int16_t* B, int len,
+                          const uint16_t* WEBP_RESTRICT best_y,
+                          uint16_t* WEBP_RESTRICT out, int bit_depth);
+void (*SharpYuvConvertRowY)(const uint16_t* WEBP_RESTRICT best_y,
+                            const int16_t* WEBP_RESTRICT best_uv, int width,
+                            int uv_w, const int coeffs[4], int sfix,
+                            int yuv_bit_depth, void* WEBP_RESTRICT y_out);
+void (*SharpYuvConvertRowUV)(const int16_t* WEBP_RESTRICT best_uv, int uv_w,
+                             const int coeffs_u[4], const int coeffs_v[4],
+                             int sfix, int yuv_bit_depth,
+                             void* WEBP_RESTRICT u_out,
+                             void* WEBP_RESTRICT v_out);
+void (*SharpYuvUpdateW709)(const uint16_t* WEBP_RESTRICT src,
+                           uint16_t* WEBP_RESTRICT dst, int w, int bit_depth);
+void (*SharpYuvUpdateChroma709)(const uint16_t* WEBP_RESTRICT src1,
+                                const uint16_t* WEBP_RESTRICT src2,
+                                int16_t* WEBP_RESTRICT dst, int uv_w,
+                                int bit_depth);
+void (*SharpYuvUpdateWSrgb)(const uint16_t* WEBP_RESTRICT src,
+                            uint16_t* WEBP_RESTRICT dst, int w, int bit_depth);
+void (*SharpYuvUpdateChromaSrgb)(const uint16_t* WEBP_RESTRICT src1,
+                                 const uint16_t* WEBP_RESTRICT src2,
+                                 int16_t* WEBP_RESTRICT dst, int uv_w,
+                                 int bit_depth);
 
 extern VP8CPUInfo SharpYuvGetCPUInfo;
 extern void InitSharpYuvSSE2(void);

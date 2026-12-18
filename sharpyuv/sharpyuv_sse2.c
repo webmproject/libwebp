@@ -24,8 +24,10 @@ static uint16_t clip_SSE2(int v, int max) {
   return (v < 0) ? 0 : (v > max) ? max : (uint16_t)v;
 }
 
-static uint64_t SharpYuvUpdateY_SSE2(const uint16_t* ref, const uint16_t* src,
-                                     uint16_t* dst, int len, int bit_depth) {
+static uint64_t SharpYuvUpdateY_SSE2(const uint16_t* WEBP_RESTRICT ref,
+                                     const uint16_t* WEBP_RESTRICT src,
+                                     uint16_t* WEBP_RESTRICT dst, int len,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   uint64_t diff = 0;
   uint32_t tmp[4];
@@ -59,8 +61,9 @@ static uint64_t SharpYuvUpdateY_SSE2(const uint16_t* ref, const uint16_t* src,
   return diff;
 }
 
-static void SharpYuvUpdateRGB_SSE2(const int16_t* ref, const int16_t* src,
-                                   int16_t* dst, int len) {
+static void SharpYuvUpdateRGB_SSE2(const int16_t* WEBP_RESTRICT ref,
+                                   const int16_t* WEBP_RESTRICT src,
+                                   int16_t* WEBP_RESTRICT dst, int len) {
   int i = 0;
   for (i = 0; i <= len - 8; i += 8) {
     const __m128i A = _mm_loadu_si128((const __m128i*)(ref + i));
@@ -77,8 +80,10 @@ static void SharpYuvUpdateRGB_SSE2(const int16_t* ref, const int16_t* src,
 }
 
 static void SharpYuvFilterRow16_SSE2(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m128i kCst8 = _mm_set1_epi16(8);
@@ -131,8 +136,10 @@ static WEBP_INLINE __m128i s16_to_s32(__m128i in) {
 }
 
 static void SharpYuvFilterRow32_SSE2(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const __m128i kCst8 = _mm_set1_epi32(8);
@@ -177,8 +184,8 @@ static void SharpYuvFilterRow32_SSE2(const int16_t* A, const int16_t* B,
 }
 
 static void SharpYuvFilterRow_SSE2(const int16_t* A, const int16_t* B, int len,
-                                   const uint16_t* best_y, uint16_t* out,
-                                   int bit_depth) {
+                                   const uint16_t* WEBP_RESTRICT best_y,
+                                   uint16_t* WEBP_RESTRICT out, int bit_depth) {
   if (bit_depth <= 10) {
     SharpYuvFilterRow16_SSE2(A, B, len, best_y, out, bit_depth);
   } else {

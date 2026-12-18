@@ -158,7 +158,7 @@ static WEBP_INLINE int Shift(int v, int shift) {
 static void ImportOneRow(const uint8_t* const r_ptr, const uint8_t* const g_ptr,
                          const uint8_t* const b_ptr, int rgb_step,
                          int rgb_bit_depth, int pic_width,
-                         fixed_y_t* const dst) {
+                         fixed_y_t* WEBP_RESTRICT const dst) {
   // Convert the rgb_step from a number of bytes to a number of uint8_t or
   // uint16_t values depending the bit depth.
   const int step = (rgb_bit_depth > 8) ? rgb_step / 2 : rgb_step;

@@ -41,12 +41,14 @@ extern "C" {
 // is declared. This may allow for improved optimizations due to the lack of
 // pointer aliasing. See also:
 // https://en.cppreference.com/w/c/language/restrict
+#ifndef WEBP_RESTRICT
 #if defined(__GNUC__)
 #define WEBP_RESTRICT __restrict__
 #elif defined(_MSC_VER)
 #define WEBP_RESTRICT __restrict
 #else
 #define WEBP_RESTRICT
+#endif
 #endif
 
 //------------------------------------------------------------------------------
@@ -62,6 +64,15 @@ extern "C" {
 #define WEBP_NO_UNROLL _Pragma("GCC unroll 1")
 #else
 #define WEBP_NO_UNROLL
+#endif
+
+// Place right before a 'for' loop to tell the compiler not to auto-vectorize
+// it, avoiding runtime pointer-alias checks on small tail loops whose pointers
+// may belong to different allocations or alias each other.
+#if defined(__clang__)
+#define WEBP_NO_VECTORIZE _Pragma("clang loop vectorize(disable)")
+#else
+#define WEBP_NO_VECTORIZE
 #endif
 
 //------------------------------------------------------------------------------

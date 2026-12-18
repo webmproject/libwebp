@@ -223,6 +223,7 @@ static void VerticalUnfilter_NEON(const uint8_t* prev, const uint8_t* in,
       const uint8x16_t C = vaddq_u8(A, B);
       vst1q_u8(&out[i], C);
     }
+    WEBP_NO_VECTORIZE
     for (; i < width; ++i) out[i] = in[i] + prev[i];
   }
 }

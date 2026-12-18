@@ -21,8 +21,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-static uint64_t SharpYuvUpdateY_NEON(const uint16_t* ref, const uint16_t* src,
-                                     uint16_t* dst, int len, int bit_depth) {
+static uint64_t SharpYuvUpdateY_NEON(const uint16_t* WEBP_RESTRICT ref,
+                                     const uint16_t* WEBP_RESTRICT src,
+                                     uint16_t* WEBP_RESTRICT dst, int len,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const int16x8_t zero = vdupq_n_s16(0);
@@ -52,8 +54,9 @@ static uint64_t SharpYuvUpdateY_NEON(const uint16_t* ref, const uint16_t* src,
   return diff;
 }
 
-static void SharpYuvUpdateRGB_NEON(const int16_t* ref, const int16_t* src,
-                                   int16_t* dst, int len) {
+static void SharpYuvUpdateRGB_NEON(const int16_t* WEBP_RESTRICT ref,
+                                   const int16_t* WEBP_RESTRICT src,
+                                   int16_t* WEBP_RESTRICT dst, int len) {
   int i;
   for (i = 0; i <= len - 8; i += 8) {
     const int16x8_t A = vld1q_s16(ref + i);
@@ -70,8 +73,10 @@ static void SharpYuvUpdateRGB_NEON(const int16_t* ref, const int16_t* src,
 }
 
 static void SharpYuvFilterRow16_NEON(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const int16x8_t max = vdupq_n_s16(max_y);
@@ -112,8 +117,10 @@ static void SharpYuvFilterRow16_NEON(const int16_t* A, const int16_t* B,
 }
 
 static void SharpYuvFilterRow32_NEON(const int16_t* A, const int16_t* B,
-                                     int len, const uint16_t* best_y,
-                                     uint16_t* out, int bit_depth) {
+                                     int len,
+                                     const uint16_t* WEBP_RESTRICT best_y,
+                                     uint16_t* WEBP_RESTRICT out,
+                                     int bit_depth) {
   const int max_y = (1 << bit_depth) - 1;
   int i;
   const uint16x8_t max = vdupq_n_u16(max_y);
@@ -152,8 +159,8 @@ static void SharpYuvFilterRow32_NEON(const int16_t* A, const int16_t* B,
 }
 
 static void SharpYuvFilterRow_NEON(const int16_t* A, const int16_t* B, int len,
-                                   const uint16_t* best_y, uint16_t* out,
-                                   int bit_depth) {
+                                   const uint16_t* WEBP_RESTRICT best_y,
+                                   uint16_t* WEBP_RESTRICT out, int bit_depth) {
   if (bit_depth <= 10) {
     SharpYuvFilterRow16_NEON(A, B, len, best_y, out, bit_depth);
   } else {
@@ -184,10 +191,11 @@ static WEBP_INLINE int32x4_t Convert4_NEON(int32x4_t R, int32x4_t G,
   return vcombine_s32(vmovn_s64(lo), vmovn_s64(hi));
 }
 
-static void SharpYuvConvertRowY_NEON(const uint16_t* best_y,
-                                     const int16_t* best_uv, int width,
-                                     int uv_w, const int coeffs[4], int sfix,
-                                     int yuv_bit_depth, void* y_out) {
+static void SharpYuvConvertRowY_NEON(const uint16_t* WEBP_RESTRICT best_y,
+                                     const int16_t* WEBP_RESTRICT best_uv,
+                                     int width, int uv_w, const int coeffs[4],
+                                     int sfix, int yuv_bit_depth,
+                                     void* WEBP_RESTRICT y_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
   const int64_t c_sum =
@@ -266,11 +274,12 @@ static void SharpYuvConvertRowY_NEON(const uint16_t* best_y,
   }
 }
 
-static void SharpYuvConvertRowUV_NEON(const int16_t* best_uv, int uv_w,
-                                      const int coeffs_u[4],
+static void SharpYuvConvertRowUV_NEON(const int16_t* WEBP_RESTRICT best_uv,
+                                      int uv_w, const int coeffs_u[4],
                                       const int coeffs_v[4], int sfix,
-                                      int yuv_bit_depth, void* u_out,
-                                      void* v_out) {
+                                      int yuv_bit_depth,
+                                      void* WEBP_RESTRICT u_out,
+                                      void* WEBP_RESTRICT v_out) {
   const int shift = SHARPYUV_YUV_FIX + sfix;
   const int64_t rounder = 1LL << (shift - 1);
   const int64x2_t bias_u = vdupq_n_s64((int64_t)coeffs_u[3] + rounder);
@@ -428,8 +437,8 @@ static WEBP_INLINE uint32x4_t SharpYuvRGBToGray4_NEON(uint32x4_t R,
   return vcombine_u32(vmovn_u64(lo), vmovn_u64(hi));
 }
 
-static void UpdateW_NEON(const uint16_t* src, uint16_t* dst, int w,
-                         int bit_depth,
+static void UpdateW_NEON(const uint16_t* WEBP_RESTRICT src,
+                         uint16_t* WEBP_RESTRICT dst, int w, int bit_depth,
                          SharpYuvTransferFunctionType transfer_type,
                          const uint32_t* g2l_tab, const uint32_t* l2g_tab) {
   const int shift_right = bit_depth - SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS;
@@ -460,13 +469,15 @@ static void UpdateW_NEON(const uint16_t* src, uint16_t* dst, int w,
   }
 }
 
-static void SharpYuvUpdateW709_NEON(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateW709_NEON(const uint16_t* WEBP_RESTRICT src,
+                                    uint16_t* WEBP_RESTRICT dst, int w,
                                     int bit_depth) {
   UpdateW_NEON(src, dst, w, bit_depth, kSharpYuvTransferFunctionBt709,
                kSharpYuvGammaToLinearTabS, kSharpYuvLinearToGammaTabS);
 }
 
-static void SharpYuvUpdateWSrgb_NEON(const uint16_t* src, uint16_t* dst, int w,
+static void SharpYuvUpdateWSrgb_NEON(const uint16_t* WEBP_RESTRICT src,
+                                     uint16_t* WEBP_RESTRICT dst, int w,
                                      int bit_depth) {
   UpdateW_NEON(src, dst, w, bit_depth, kSharpYuvTransferFunctionSrgb,
                kSharpYuvGammaToLinearTabSrgb, kSharpYuvLinearToGammaTabSrgb);
@@ -497,8 +508,10 @@ static WEBP_INLINE uint16x8_t ScaleDown8_NEON(const uint16_t* p1,
   }
 }
 
-static void UpdateChroma_NEON(const uint16_t* src1, const uint16_t* src2,
-                              int16_t* dst, int uv_w, int bit_depth,
+static void UpdateChroma_NEON(const uint16_t* WEBP_RESTRICT src1,
+                              const uint16_t* WEBP_RESTRICT src2,
+                              int16_t* WEBP_RESTRICT dst, int uv_w,
+                              int bit_depth,
                               SharpYuvTransferFunctionType transfer_type,
                               const uint32_t* g2l_tab,
                               const uint32_t* l2g_tab) {
@@ -567,17 +580,19 @@ static void UpdateChroma_NEON(const uint16_t* src1, const uint16_t* src2,
   }
 }
 
-static void SharpYuvUpdateChroma709_NEON(const uint16_t* src1,
-                                         const uint16_t* src2, int16_t* dst,
-                                         int uv_w, int bit_depth) {
+static void SharpYuvUpdateChroma709_NEON(const uint16_t* WEBP_RESTRICT src1,
+                                         const uint16_t* WEBP_RESTRICT src2,
+                                         int16_t* WEBP_RESTRICT dst, int uv_w,
+                                         int bit_depth) {
   UpdateChroma_NEON(src1, src2, dst, uv_w, bit_depth,
                     kSharpYuvTransferFunctionBt709, kSharpYuvGammaToLinearTabS,
                     kSharpYuvLinearToGammaTabS);
 }
 
-static void SharpYuvUpdateChromaSrgb_NEON(const uint16_t* src1,
-                                          const uint16_t* src2, int16_t* dst,
-                                          int uv_w, int bit_depth) {
+static void SharpYuvUpdateChromaSrgb_NEON(const uint16_t* WEBP_RESTRICT src1,
+                                          const uint16_t* WEBP_RESTRICT src2,
+                                          int16_t* WEBP_RESTRICT dst, int uv_w,
+                                          int bit_depth) {
   UpdateChroma_NEON(
       src1, src2, dst, uv_w, bit_depth, kSharpYuvTransferFunctionSrgb,
       kSharpYuvGammaToLinearTabSrgb, kSharpYuvLinearToGammaTabSrgb);
