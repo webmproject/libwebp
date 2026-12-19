@@ -348,7 +348,15 @@ static void AddGreenToBlueAndRed_AVX2(const uint32_t* const src, int num_pixels,
   const __m256i kCstShuffle = _mm256_set_epi8(
       -1, 29, -1, 29, -1, 25, -1, 25, -1, 21, -1, 21, -1, 17, -1, 17, -1, 13,
       -1, 13, -1, 9, -1, 9, -1, 5, -1, 5, -1, 1, -1, 1);
-  for (i = 0; i + 8 <= num_pixels; i += 8) {
+  for (i = 0; i + 16 <= num_pixels; i += 16) {
+    const __m256i in0 = _mm256_loadu_si256((const __m256i*)&src[i]);
+    const __m256i in1 = _mm256_loadu_si256((const __m256i*)&src[i + 8]);
+    const __m256i g0 = _mm256_shuffle_epi8(in0, kCstShuffle);
+    const __m256i g1 = _mm256_shuffle_epi8(in1, kCstShuffle);
+    _mm256_storeu_si256((__m256i*)&dst[i], _mm256_add_epi8(in0, g0));
+    _mm256_storeu_si256((__m256i*)&dst[i + 8], _mm256_add_epi8(in1, g1));
+  }
+  for (; i + 8 <= num_pixels; i += 8) {
     const __m256i in = _mm256_loadu_si256((const __m256i*)&src[i]);  // argb
     const __m256i in_0g0g = _mm256_shuffle_epi8(in, kCstShuffle);    // 0g0g
     const __m256i out = _mm256_add_epi8(in, in_0g0g);
@@ -380,7 +388,27 @@ static void TransformColorInverse_AVX2(const VP8LMultipliers* const m,
       -1, 2, -1, -1, -1, 6, -1, -1, -1, 10, -1, -1, -1, 14, -1, -1, -1, 18, -1,
       -1, -1, 22, -1, -1, -1, 26, -1, -1, -1, 30, -1, -1);
   int i;
-  for (i = 0; i + 8 <= num_pixels; i += 8) {
+  for (i = 0; i + 16 <= num_pixels; i += 16) {
+    const __m256i A0 = _mm256_loadu_si256((const __m256i*)(src + i));
+    const __m256i A1 = _mm256_loadu_si256((const __m256i*)(src + i + 8));
+    const __m256i B0 = _mm256_shuffle_epi8(A0, perm1);  // argb -> g0g0
+    const __m256i B1 = _mm256_shuffle_epi8(A1, perm1);
+    const __m256i C0 = _mm256_mulhi_epi16(B0, mults_rb);
+    const __m256i C1 = _mm256_mulhi_epi16(B1, mults_rb);
+    const __m256i D0 = _mm256_add_epi8(A0, C0);
+    const __m256i D1 = _mm256_add_epi8(A1, C1);
+    const __m256i E0 = _mm256_shuffle_epi8(D0, perm2);
+    const __m256i E1 = _mm256_shuffle_epi8(D1, perm2);
+    const __m256i F0 = _mm256_mulhi_epi16(E0, mults_b2);
+    const __m256i F1 = _mm256_mulhi_epi16(E1, mults_b2);
+    const __m256i G0 = _mm256_add_epi8(D0, F0);
+    const __m256i G1 = _mm256_add_epi8(D1, F1);
+    const __m256i out0 = _mm256_blendv_epi8(G0, A0, mask_ag);
+    const __m256i out1 = _mm256_blendv_epi8(G1, A1, mask_ag);
+    _mm256_storeu_si256((__m256i*)&dst[i], out0);
+    _mm256_storeu_si256((__m256i*)&dst[i + 8], out1);
+  }
+  for (; i + 8 <= num_pixels; i += 8) {
     const __m256i A = _mm256_loadu_si256((const __m256i*)(src + i));
     const __m256i B = _mm256_shuffle_epi8(A, perm1);  // argb -> g0g0
     const __m256i C = _mm256_mulhi_epi16(B, mults_rb);
