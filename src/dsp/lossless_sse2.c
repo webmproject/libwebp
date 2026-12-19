@@ -248,8 +248,52 @@ GENERATE_PREDICTOR_1(4, upper[i - 1])
 // Due to averages with integers, values cannot be accumulated in parallel for
 // predictors 5 to 7.
 GENERATE_PREDICTOR_ADD(Predictor5_SSE2, PredictorAdd5_SSE2)
-GENERATE_PREDICTOR_ADD(Predictor6_SSE2, PredictorAdd6_SSE2)
-GENERATE_PREDICTOR_ADD(Predictor7_SSE2, PredictorAdd7_SSE2)
+
+// Keep the left pixel resident in an XMM register to avoid per-pixel
+// GPR <-> XMM round-trips.
+#define DO_PRED_AVG2(U_REG, SRC_REG, K)                                 \
+  do {                                                                  \
+    const __m128i avg1 = _mm_avg_epu8(L, (U_REG));                      \
+    const __m128i one = _mm_and_si128(_mm_xor_si128(L, (U_REG)), ones); \
+    const __m128i pred = _mm_sub_epi8(avg1, one);                       \
+    L = _mm_add_epi8(pred, (SRC_REG));                                  \
+    out[i + (K)] = (uint32_t)_mm_cvtsi128_si32(L);                      \
+  } while (0)
+
+#define GENERATE_PREDICTOR_AVG2(X, UPPER_EXPR)                              \
+  static void PredictorAdd##X##_SSE2(const uint32_t* in,                    \
+                                     const uint32_t* upper, int num_pixels, \
+                                     uint32_t* WEBP_RESTRICT out) {         \
+    int i;                                                                  \
+    const __m128i ones = _mm_set1_epi8(1);                                  \
+    __m128i L;                                                              \
+    if (num_pixels <= 0) return;                                            \
+    L = _mm_cvtsi32_si128((int)out[-1]);                                    \
+    for (i = 0; i + 4 <= num_pixels; i += 4) {                              \
+      __m128i src = _mm_loadu_si128((const __m128i*)&in[i]);                \
+      __m128i U = _mm_loadu_si128((const __m128i*)&(UPPER_EXPR));           \
+      DO_PRED_AVG2(U, src, 0);                                              \
+      U = _mm_srli_si128(U, 4);                                             \
+      src = _mm_srli_si128(src, 4);                                         \
+      DO_PRED_AVG2(U, src, 1);                                              \
+      U = _mm_srli_si128(U, 4);                                             \
+      src = _mm_srli_si128(src, 4);                                         \
+      DO_PRED_AVG2(U, src, 2);                                              \
+      U = _mm_srli_si128(U, 4);                                             \
+      src = _mm_srli_si128(src, 4);                                         \
+      DO_PRED_AVG2(U, src, 3);                                              \
+    }                                                                       \
+    for (; i < num_pixels; ++i) {                                           \
+      const __m128i src = _mm_cvtsi32_si128((int)in[i]);                    \
+      const __m128i U = _mm_cvtsi32_si128((int)(UPPER_EXPR));               \
+      DO_PRED_AVG2(U, src, 0);                                              \
+    }                                                                       \
+  }
+
+GENERATE_PREDICTOR_AVG2(6, upper[i - 1])
+GENERATE_PREDICTOR_AVG2(7, upper[i])
+#undef GENERATE_PREDICTOR_AVG2
+#undef DO_PRED_AVG2
 
 #define GENERATE_PREDICTOR_2(X, IN)                                         \
   static void PredictorAdd##X##_SSE2(const uint32_t* in,                    \
@@ -428,8 +472,59 @@ static void PredictorAdd12_SSE2(const uint32_t* in, const uint32_t* upper,
 #undef DO_PRED12_SHIFT
 
 // Due to averages with integers, values cannot be accumulated in parallel for
-// predictors 13.
-GENERATE_PREDICTOR_ADD(Predictor13_SSE2, PredictorAdd13_SSE2)
+// predictors 13. Keep the unpacked left pixel resident in XMM and pre-unpack
+// 4 pixels of upper/upper-1 at a time.
+#define DO_PRED13(T_REG, TL_REG, SRC_REG, K)            \
+  do {                                                  \
+    const __m128i avg = _mm_add_epi16((T_REG), L);      \
+    const __m128i A0 = _mm_srli_epi16(avg, 1);          \
+    const __m128i A1 = _mm_sub_epi16(A0, (TL_REG));     \
+    const __m128i BgtA = _mm_cmpgt_epi16((TL_REG), A0); \
+    const __m128i A2 = _mm_sub_epi16(A1, BgtA);         \
+    const __m128i A3 = _mm_srai_epi16(A2, 1);           \
+    const __m128i A4 = _mm_add_epi16(A0, A3);           \
+    const __m128i A5 = _mm_packus_epi16(A4, A4);        \
+    const __m128i res = _mm_add_epi8(A5, (SRC_REG));    \
+    out[i + (K)] = (uint32_t)_mm_cvtsi128_si32(res);    \
+    L = _mm_unpacklo_epi8(res, zero);                   \
+  } while (0)
+
+static void PredictorAdd13_SSE2(const uint32_t* in, const uint32_t* upper,
+                                int num_pixels, uint32_t* WEBP_RESTRICT out) {
+  int i;
+  const __m128i zero = _mm_setzero_si128();
+  __m128i L;
+  if (num_pixels <= 0) return;
+  L = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)out[-1]), zero);
+  for (i = 0; i + 4 <= num_pixels; i += 4) {
+    __m128i src = _mm_loadu_si128((const __m128i*)&in[i]);
+    const __m128i T = _mm_loadu_si128((const __m128i*)&upper[i]);
+    const __m128i TL = _mm_loadu_si128((const __m128i*)&upper[i - 1]);
+    __m128i T_lo = _mm_unpacklo_epi8(T, zero);
+    __m128i TL_lo = _mm_unpacklo_epi8(TL, zero);
+    __m128i T_hi = _mm_unpackhi_epi8(T, zero);
+    __m128i TL_hi = _mm_unpackhi_epi8(TL, zero);
+    DO_PRED13(T_lo, TL_lo, src, 0);
+    T_lo = _mm_srli_si128(T_lo, 8);
+    TL_lo = _mm_srli_si128(TL_lo, 8);
+    src = _mm_srli_si128(src, 4);
+    DO_PRED13(T_lo, TL_lo, src, 1);
+    src = _mm_srli_si128(src, 4);
+    DO_PRED13(T_hi, TL_hi, src, 2);
+    T_hi = _mm_srli_si128(T_hi, 8);
+    TL_hi = _mm_srli_si128(TL_hi, 8);
+    src = _mm_srli_si128(src, 4);
+    DO_PRED13(T_hi, TL_hi, src, 3);
+  }
+  for (; i < num_pixels; ++i) {
+    const __m128i src = _mm_cvtsi32_si128((int)in[i]);
+    const __m128i T = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)upper[i]), zero);
+    const __m128i TL =
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)upper[i - 1]), zero);
+    DO_PRED13(T, TL, src, 0);
+  }
+}
+#undef DO_PRED13
 
 //------------------------------------------------------------------------------
 // Subtract-Green Transform
