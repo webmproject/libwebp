@@ -212,7 +212,21 @@ static void HorizontalUnfilter_SSE2(const uint8_t* prev, const uint8_t* in,
   out[0] = (uint8_t)(in[0] + (prev == NULL ? 0 : prev[0]));
   if (width <= 1) return;
   last = _mm_set_epi32(0, 0, 0, out[0]);
-  for (i = 1; i + 8 <= width; i += 8) {
+  for (i = 1; i + 16 <= width; i += 16) {
+    const __m128i A0 = _mm_loadu_si128((const __m128i*)(in + i));
+    const __m128i A1 = _mm_add_epi8(A0, last);
+    const __m128i A2 = _mm_slli_si128(A1, 1);
+    const __m128i A3 = _mm_add_epi8(A1, A2);
+    const __m128i A4 = _mm_slli_si128(A3, 2);
+    const __m128i A5 = _mm_add_epi8(A3, A4);
+    const __m128i A6 = _mm_slli_si128(A5, 4);
+    const __m128i A7 = _mm_add_epi8(A5, A6);
+    const __m128i A8 = _mm_slli_si128(A7, 8);
+    const __m128i A9 = _mm_add_epi8(A7, A8);
+    _mm_storeu_si128((__m128i*)(out + i), A9);
+    last = _mm_srli_si128(A9, 15);
+  }
+  if (i + 8 <= width) {
     const __m128i A0 = _mm_loadl_epi64((const __m128i*)(in + i));
     const __m128i A1 = _mm_add_epi8(A0, last);
     const __m128i A2 = _mm_slli_si128(A1, 1);
@@ -222,7 +236,7 @@ static void HorizontalUnfilter_SSE2(const uint8_t* prev, const uint8_t* in,
     const __m128i A6 = _mm_slli_si128(A5, 4);
     const __m128i A7 = _mm_add_epi8(A5, A6);
     _mm_storel_epi64((__m128i*)(out + i), A7);
-    last = _mm_srli_epi64(A7, 56);
+    i += 8;
   }
   for (; i < width; ++i) out[i] = (uint8_t)(in[i] + out[i - 1]);
 }
