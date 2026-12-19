@@ -192,18 +192,18 @@ static void ReconstructRow(const VP8Decoder* const dec,
     {
       const int y_offset = cache_id * 16 * dec->cache_y_stride;
       const int uv_offset = cache_id * 8 * dec->cache_uv_stride;
-      uint8_t* const y_out = dec->cache_y + mb_x * 16 + y_offset;
-      uint8_t* const u_out = dec->cache_u + mb_x * 8 + uv_offset;
-      uint8_t* const v_out = dec->cache_v + mb_x * 8 + uv_offset;
+      uint8_t* WEBP_BIDI_INDEXABLE const y_out =
+          dec->cache_y + mb_x * 16 + y_offset;
+      uint8_t* WEBP_BIDI_INDEXABLE const u_out =
+          dec->cache_u + mb_x * 8 + uv_offset;
+      uint8_t* WEBP_BIDI_INDEXABLE const v_out =
+          dec->cache_v + mb_x * 8 + uv_offset;
       for (j = 0; j < 16; ++j) {
-        WEBP_UNSAFE_MEMCPY(y_out + j * dec->cache_y_stride, y_dst + j * BPS,
-                           16);
+        memcpy(y_out + j * dec->cache_y_stride, y_dst + j * BPS, 16);
       }
       for (j = 0; j < 8; ++j) {
-        WEBP_UNSAFE_MEMCPY(u_out + j * dec->cache_uv_stride, u_dst + j * BPS,
-                           8);
-        WEBP_UNSAFE_MEMCPY(v_out + j * dec->cache_uv_stride, v_dst + j * BPS,
-                           8);
+        memcpy(u_out + j * dec->cache_uv_stride, u_dst + j * BPS, 8);
+        memcpy(v_out + j * dec->cache_uv_stride, v_dst + j * BPS, 8);
       }
     }
   }
@@ -433,9 +433,12 @@ WEBP_NODISCARD static int FinishRow(void* arg1, void* arg2) {
   const int uvsize = (extra_y_rows / 2) * dec->cache_uv_stride;
   const int y_offset = cache_id * 16 * dec->cache_y_stride;
   const int uv_offset = cache_id * 8 * dec->cache_uv_stride;
-  uint8_t* const ydst = dec->cache_y - ysize + y_offset;
-  uint8_t* const udst = dec->cache_u - uvsize + uv_offset;
-  uint8_t* const vdst = dec->cache_v - uvsize + uv_offset;
+  uint8_t* WEBP_BIDI_INDEXABLE const ydst =
+      dec->cache_y - ysize + y_offset;
+  uint8_t* WEBP_BIDI_INDEXABLE const udst =
+      dec->cache_u - uvsize + uv_offset;
+  uint8_t* WEBP_BIDI_INDEXABLE const vdst =
+      dec->cache_v - uvsize + uv_offset;
   const int mb_y = ctx->mb_y;
   const int is_first_row = (mb_y == 0);
   const int is_last_row = (mb_y >= dec->br_mb_y - 1);
@@ -510,12 +513,9 @@ WEBP_NODISCARD static int FinishRow(void* arg1, void* arg2) {
   // rotate top samples if needed
   if (cache_id + 1 == dec->num_caches) {
     if (!is_last_row) {
-      WEBP_UNSAFE_MEMCPY(dec->cache_y - ysize, ydst + 16 * dec->cache_y_stride,
-                         ysize);
-      WEBP_UNSAFE_MEMCPY(dec->cache_u - uvsize, udst + 8 * dec->cache_uv_stride,
-                         uvsize);
-      WEBP_UNSAFE_MEMCPY(dec->cache_v - uvsize, vdst + 8 * dec->cache_uv_stride,
-                         uvsize);
+      memcpy(dec->cache_y - ysize, ydst + 16 * dec->cache_y_stride, ysize);
+      memcpy(dec->cache_u - uvsize, udst + 8 * dec->cache_uv_stride, uvsize);
+      memcpy(dec->cache_v - uvsize, vdst + 8 * dec->cache_uv_stride, uvsize);
     }
   }
 
@@ -753,6 +753,8 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   }
 
   mem = (uint8_t*)dec->mem;
+  uint8_t* WEBP_BIDI_INDEXABLE const mem_base =
+      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, dec->mem, dec->mem_size);
   dec->intra_t = mem;
   mem += intra_pred_mode_size;
 
@@ -793,11 +795,16 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
     const int extra_rows = kFilterExtraRows[dec->filter_type];
     const int extra_y = extra_rows * dec->cache_y_stride;
     const int extra_uv = (extra_rows / 2) * dec->cache_uv_stride;
-    dec->cache_y = mem + extra_y;
-    dec->cache_u =
-        dec->cache_y + 16 * num_caches * dec->cache_y_stride + extra_uv;
-    dec->cache_v =
-        dec->cache_u + 8 * num_caches * dec->cache_uv_stride + extra_uv;
+    uint8_t* WEBP_BIDI_INDEXABLE const cache_mem =
+        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, mem, cache_size);
+    uint8_t* WEBP_BIDI_INDEXABLE const cache_y = cache_mem + extra_y;
+    uint8_t* WEBP_BIDI_INDEXABLE const cache_u =
+        cache_y + 16 * num_caches * dec->cache_y_stride + extra_uv;
+    uint8_t* WEBP_BIDI_INDEXABLE const cache_v =
+        cache_u + 8 * num_caches * dec->cache_uv_stride + extra_uv;
+    dec->cache_y = cache_y;
+    dec->cache_u = cache_u;
+    dec->cache_v = cache_v;
     dec->cache_id = 0;
   }
   mem += cache_size;
@@ -815,11 +822,11 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   assert(mem <= (uint8_t*)dec->mem + dec->mem_size);
 
   // note: left/top-info is initialized once for all.
-  WEBP_UNSAFE_MEMSET(dec->mb_info - 1, 0, mb_info_size);
+  memset(mem_base + intra_pred_mode_size + top_size, 0, mb_info_size);
   VP8InitScanline(dec);  // initialize left too.
 
   // initialize top
-  WEBP_UNSAFE_MEMSET(dec->intra_t, B_DC_PRED, intra_pred_mode_size);
+  memset(mem_base, B_DC_PRED, intra_pred_mode_size);
 
   return 1;
 }
