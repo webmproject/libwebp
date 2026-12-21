@@ -332,16 +332,16 @@ struct Sum {
 static void MinLACutProfile(const uint32_t* WEBP_RESTRICT const cooccurrence,
                             uint32_t num_colors,
                             const uint8_t* WEBP_RESTRICT const order,
-                            int64_t* WEBP_RESTRICT const cut) {
+                            int32_t* WEBP_RESTRICT const cut) {
   uint32_t k;
-  int64_t running = 0;
+  int32_t running = 0;
   cut[0] = 0;
   for (k = 0; k < num_colors; ++k) {
     const uint32_t* const row = &cooccurrence[order[k] * num_colors];
-    int64_t to_before = 0, to_after = 0;
+    int32_t to_before = 0, to_after = 0;
     uint32_t m;
-    for (m = 0; m < k; ++m) to_before += row[order[m]];
-    for (m = k + 1; m < num_colors; ++m) to_after += row[order[m]];
+    for (m = 0; m < k; ++m) to_before += (int32_t)row[order[m]];
+    for (m = k + 1; m < num_colors; ++m) to_after += (int32_t)row[order[m]];
     running += to_after - to_before;
     cut[k + 1] = running;
   }
@@ -361,35 +361,37 @@ ActualColorIdx(const uint8_t* WEBP_RESTRICT const order, uint32_t at,
 // isn't worth moving never gets shuffled sideways for no gain.
 static uint32_t MinLABestSlot(const uint32_t* WEBP_RESTRICT const cooccurrence,
                               uint32_t num_colors, uint32_t at,
-                              const int64_t* WEBP_RESTRICT const cut,
+                              const int32_t* WEBP_RESTRICT const cut,
                               const uint8_t* WEBP_RESTRICT const order,
-                              const uint64_t* WEBP_RESTRICT const row_sum) {
+                              const uint32_t* WEBP_RESTRICT const row_sum) {
   const uint32_t color = order[at];
   const uint32_t* const row = &cooccurrence[color * num_colors];
   const uint32_t m = num_colors - 1;
   // The self-cooccurrence term is always 0, so summing over all colors but
   // 'color' (as own(j) needs) equals summing over all of them, i.e. row_sum.
-  const int64_t total_w = row_sum[color];
-  int64_t left_w = 0, left_wr = 0, pre_v = 0;
+  const int32_t total_w = (int32_t)row_sum[color];
+  int32_t left_w = 0, pre_v = 0;
+  int64_t left_wr = 0;
   uint32_t j, best_j = 0;
   int64_t best = WEBP_INT64_MAX, at_cost = 0;
   for (j = 0; j < num_colors; ++j) {
     const uint32_t r = ActualColorIdx(order, at, m, j);
     // color's own edges: sum_u w(u) * |j - (r_u + (r_u >= j))|,
     // up to a constant
-    const int64_t own = j * (2 * left_w - total_w) - left_w - 2 * left_wr;
+    const int64_t own =
+        (int64_t)j * (2 * left_w - total_w) - left_w - 2 * left_wr;
     // edges between the untouched colors that straddle slot j
-    const int64_t straddle =
+    const int32_t straddle =
         (j <= at) ? cut[j] - pre_v
-                  : cut[j + 1] - (total_w - pre_v - row[order[j]]);
+                  : cut[j + 1] - (total_w - pre_v - (int32_t)row[order[j]]);
     const int64_t cost = own + straddle;
     if (cost < best) {
       best = cost;
       best_j = j;
     }
     if (j == at) at_cost = cost;
-    pre_v += row[order[j]];
-    left_w += row[r];
+    pre_v += (int32_t)row[order[j]];
+    left_w += (int32_t)row[r];
     left_wr += (int64_t)row[r] * j;
   }
   return (at_cost == best) ? at : best_j;  // at_cost >= best always holds
@@ -402,15 +404,17 @@ static uint32_t MinLABestSlot(const uint32_t* WEBP_RESTRICT const cooccurrence,
 static void PaletteMinLARefine(const uint32_t* WEBP_RESTRICT const cooccurrence,
                                uint32_t num_colors,
                                uint8_t* WEBP_RESTRICT const order) {
-  int64_t cut[MAX_PALETTE_SIZE + 1];
-  uint64_t row_sum[MAX_PALETTE_SIZE];
+  // Max 4-connected edges in a WEBP_MAX_DIMENSION^2 image is < 2^29, so
+  // co-occurrence entries, row sums, and cuts all fit in 32 bits.
+  int32_t cut[MAX_PALETTE_SIZE + 1];
+  uint32_t row_sum[MAX_PALETTE_SIZE];
   uint32_t c;
   int sweep;
   // Per-color full row sum, independent of order[]/at: computed once here
   // instead of re-summed on every MinLABestSlot() call.
   for (c = 0; c < num_colors; ++c) {
     const uint32_t* const row = &cooccurrence[c * num_colors];
-    uint64_t sum = 0;
+    uint32_t sum = 0;
     uint32_t u;
     for (u = 0; u < num_colors; ++u) sum += row[u];
     row_sum[c] = sum;
