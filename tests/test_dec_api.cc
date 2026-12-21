@@ -510,4 +510,200 @@ TEST(WebPDec, CheckDecBufferRejectsInvalidStridesAndAddressUnderflow) {
   WebPFree(raw);
 }
 
+std::vector<uint8_t> EncodeTestPattern(int width, int height, bool lossless) {
+  std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+  for (size_t i = 0; i < rgba.size(); ++i) {
+    rgba[i] = static_cast<uint8_t>((i * 7 + (i / 4) * 13) & 0xff);
+  }
+  uint8_t* raw = nullptr;
+  const size_t sz =
+      lossless
+          ? WebPEncodeLosslessRGBA(rgba.data(), width, height, width * 4, &raw)
+          : WebPEncodeRGBA(rgba.data(), width, height, width * 4, 80.f, &raw);
+  if (raw == nullptr || sz == 0) return {};
+  std::vector<uint8_t> out(raw, raw + sz);
+  WebPFree(raw);
+  return out;
+}
+
+void ExpectDecodedBufferMatches(const WebPDecBuffer& actual,
+                                const WebPDecBuffer& expected) {
+  ASSERT_EQ(actual.colorspace, expected.colorspace);
+  ASSERT_EQ(actual.width, expected.width);
+  ASSERT_EQ(actual.height, expected.height);
+  if (WebPIsRGBMode(actual.colorspace)) {
+    const WebPRGBABuffer& a = actual.u.RGBA;
+    const WebPRGBABuffer& e = expected.u.RGBA;
+    ASSERT_NE(a.rgba, nullptr);
+    ASSERT_EQ(a.stride, e.stride);
+    ASSERT_EQ(a.size, e.size);
+    EXPECT_TRUE(std::equal(a.rgba, a.rgba + a.size, e.rgba));
+  } else {
+    const WebPYUVABuffer& a = actual.u.YUVA;
+    const WebPYUVABuffer& e = expected.u.YUVA;
+    ASSERT_NE(a.y, nullptr);
+    ASSERT_NE(a.u, nullptr);
+    ASSERT_NE(a.v, nullptr);
+    ASSERT_EQ(a.y_stride, e.y_stride);
+    ASSERT_EQ(a.u_stride, e.u_stride);
+    ASSERT_EQ(a.v_stride, e.v_stride);
+    ASSERT_EQ(a.y_size, e.y_size);
+    ASSERT_EQ(a.u_size, e.u_size);
+    ASSERT_EQ(a.v_size, e.v_size);
+    EXPECT_TRUE(std::equal(a.y, a.y + a.y_size, e.y));
+    EXPECT_TRUE(std::equal(a.u, a.u + a.u_size, e.u));
+    EXPECT_TRUE(std::equal(a.v, a.v + a.v_size, e.v));
+    if (actual.colorspace == MODE_YUVA) {
+      ASSERT_NE(a.a, nullptr);
+      ASSERT_EQ(a.a_stride, e.a_stride);
+      ASSERT_EQ(a.a_size, e.a_size);
+      EXPECT_TRUE(std::equal(a.a, a.a + a.a_size, e.a));
+    } else {
+      EXPECT_EQ(a.a, nullptr);
+      EXPECT_EQ(a.a_stride, 0);
+      EXPECT_EQ(a.a_size, 0u);
+    }
+  }
+}
+
+TEST(WebPDec, ReuseConfigAcrossColorspacesWithoutFree) {
+  struct ImageSpec {
+    int width;
+    int height;
+    bool lossless;
+  };
+  static constexpr std::array<ImageSpec, 4> kImages = {{
+      {3, 3, false},
+      {3, 3, true},
+      {100, 37, false},
+      {64, 64, true},
+  }};
+
+  for (const ImageSpec& spec : kImages) {
+    const std::vector<uint8_t> webp =
+        EncodeTestPattern(spec.width, spec.height, spec.lossless);
+    ASSERT_FALSE(webp.empty());
+
+    // Precompute fresh reference decodes for every colorspace.
+    std::array<WebPDecoderConfig, MODE_LAST> refs;
+    for (int csp = MODE_RGB; csp < MODE_LAST; ++csp) {
+      ASSERT_TRUE(WebPInitDecoderConfig(&refs[csp]));
+      refs[csp].output.colorspace = static_cast<WEBP_CSP_MODE>(csp);
+      ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &refs[csp]),
+                VP8_STATUS_OK);
+    }
+
+    for (int first = MODE_RGB; first < MODE_LAST; ++first) {
+      for (int second = MODE_RGB; second < MODE_LAST; ++second) {
+        WebPDecoderConfig config;
+        ASSERT_TRUE(WebPInitDecoderConfig(&config));
+        config.output.colorspace = static_cast<WEBP_CSP_MODE>(first);
+        ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &config), VP8_STATUS_OK);
+
+        // Reuse the same config with another colorspace without freeing
+        // config.output in between.
+        config.output.colorspace = static_cast<WEBP_CSP_MODE>(second);
+        ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &config), VP8_STATUS_OK)
+            << "first=" << first << " second=" << second
+            << " size=" << spec.width << "x" << spec.height
+            << " lossless=" << spec.lossless;
+        ExpectDecodedBufferMatches(config.output, refs[second].output);
+        WebPFreeDecBuffer(&config.output);
+      }
+    }
+
+    for (WebPDecoderConfig& ref : refs) {
+      WebPFreeDecBuffer(&ref.output);
+    }
+  }
+}
+
+TEST(WebPDec, ReuseConfigAcrossDimensionsAndIncrementalDecode) {
+  const std::vector<uint8_t> small_webp = EncodeTestPattern(3, 3, false);
+  const std::vector<uint8_t> large_webp = EncodeTestPattern(100, 37, true);
+  ASSERT_FALSE(small_webp.empty());
+  ASSERT_FALSE(large_webp.empty());
+
+  auto decode_ref = [](const std::vector<uint8_t>& data, WEBP_CSP_MODE mode,
+                       int flip, WebPDecoderConfig* ref) {
+    ASSERT_TRUE(WebPInitDecoderConfig(ref));
+    ref->output.colorspace = mode;
+    ref->options.flip = flip;
+    ASSERT_EQ(WebPDecode(data.data(), data.size(), ref), VP8_STATUS_OK);
+  };
+
+  WebPDecoderConfig ref_large_rgba, ref_small_yuv, ref_large_yuva;
+  ASSERT_NO_FATAL_FAILURE(
+      decode_ref(large_webp, MODE_RGBA, /*flip=*/0, &ref_large_rgba));
+  ASSERT_NO_FATAL_FAILURE(
+      decode_ref(small_webp, MODE_YUV, /*flip=*/1, &ref_small_yuv));
+  ASSERT_NO_FATAL_FAILURE(
+      decode_ref(large_webp, MODE_YUVA, /*flip=*/0, &ref_large_yuva));
+
+  WebPDecoderConfig config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&config));
+
+  // Start with a small YUVA decode (with flip=1).
+  config.output.colorspace = MODE_YUVA;
+  config.options.flip = 1;
+  ASSERT_EQ(WebPDecode(small_webp.data(), small_webp.size(), &config),
+            VP8_STATUS_OK);
+
+  // Switch to a larger RGBA incremental decode (WebPIAppend) without calling
+  // WebPFreeDecBuffer().
+  config.output.colorspace = MODE_RGBA;
+  config.options.flip = 0;
+  WebPIDecoder* idec = WebPIDecode(nullptr, 0, &config);
+  ASSERT_NE(idec, nullptr);
+  EXPECT_EQ(WebPIAppend(idec, large_webp.data(), large_webp.size()),
+            VP8_STATUS_OK);
+  WebPIDelete(idec);
+  ExpectDecodedBufferMatches(config.output, ref_large_rgba.output);
+
+  // Switch back to a smaller MODE_YUV incremental decode (WebPIUpdate, flip=1)
+  // without freeing.
+  config.output.colorspace = MODE_YUV;
+  config.options.flip = 1;
+  idec = WebPIDecode(nullptr, 0, &config);
+  ASSERT_NE(idec, nullptr);
+  EXPECT_EQ(WebPIUpdate(idec, small_webp.data(), small_webp.size()),
+            VP8_STATUS_OK);
+  WebPIDelete(idec);
+  ExpectDecodedBufferMatches(config.output, ref_small_yuv.output);
+
+  // Grow back to large MODE_YUVA without freeing.
+  config.output.colorspace = MODE_YUVA;
+  config.options.flip = 0;
+  ASSERT_EQ(WebPDecode(large_webp.data(), large_webp.size(), &config),
+            VP8_STATUS_OK);
+  ExpectDecodedBufferMatches(config.output, ref_large_yuva.output);
+
+  // An invalid decode in between must not leak or corrupt subsequent reuse.
+  config.output.colorspace = MODE_LAST;
+  EXPECT_EQ(WebPDecode(small_webp.data(), small_webp.size(), &config),
+            VP8_STATUS_INVALID_PARAM);
+  config.output.colorspace = MODE_RGBA;
+  ASSERT_EQ(WebPDecode(large_webp.data(), large_webp.size(), &config),
+            VP8_STATUS_OK);
+  ExpectDecodedBufferMatches(config.output, ref_large_rgba.output);
+
+  // Explicitly free after MODE_YUVA, then decode MODE_YUV: stale alpha pointer
+  // must be cleared.
+  config.output.colorspace = MODE_YUVA;
+  ASSERT_EQ(WebPDecode(large_webp.data(), large_webp.size(), &config),
+            VP8_STATUS_OK);
+  ASSERT_NE(config.output.u.YUVA.a, nullptr);
+  WebPFreeDecBuffer(&config.output);
+  config.output.colorspace = MODE_YUV;
+  config.options.flip = 1;
+  ASSERT_EQ(WebPDecode(small_webp.data(), small_webp.size(), &config),
+            VP8_STATUS_OK);
+  ExpectDecodedBufferMatches(config.output, ref_small_yuv.output);
+
+  WebPFreeDecBuffer(&config.output);
+  WebPFreeDecBuffer(&ref_large_rgba.output);
+  WebPFreeDecBuffer(&ref_small_yuv.output);
+  WebPFreeDecBuffer(&ref_large_yuva.output);
+}
+
 }  // namespace

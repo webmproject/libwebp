@@ -76,14 +76,18 @@ static VP8StatusCode AllocateBuffer(WebPDecBuffer* const buffer) {
     return VP8_STATUS_INVALID_PARAM;
   }
 
-  if (buffer->is_external_memory <= 0 && buffer->private_memory == NULL) {
+  if (buffer->is_external_memory <= 0) {
     uint8_t* output;
     int uv_stride = 0, a_stride = 0;
     uint64_t uv_size = 0, a_size = 0, total_size;
-    // We need memory and it hasn't been allocated yet.
-    // => initialize output buffer, now that dimensions are known.
+    // Release any previous internal allocation so a reused WebPDecBuffer is
+    // always reinitialized for the current dimensions and colorspace.
     int stride;
     uint64_t size;
+
+    WebPSafeFree(buffer->private_memory);
+    buffer->private_memory = NULL;
+    WEBP_UNSAFE_MEMSET(&buffer->u, 0, sizeof(buffer->u));
 
     if ((uint64_t)w * kModeBpp[mode] >= (1ull << 31)) {
       return VP8_STATUS_INVALID_PARAM;
@@ -91,8 +95,8 @@ static VP8StatusCode AllocateBuffer(WebPDecBuffer* const buffer) {
     stride = w * kModeBpp[mode];
     size = (uint64_t)stride * h;
     if (!WebPIsRGBMode(mode)) {
-      uv_stride = (w + 1) / 2;
-      uv_size = (uint64_t)uv_stride * ((h + 1) / 2);
+      uv_stride = (w >> 1) + (w & 1);
+      uv_size = (uint64_t)uv_stride * ((h >> 1) + (h & 1));
       if (mode == MODE_YUVA) {
         a_stride = w;
         a_size = (uint64_t)a_stride * h;
@@ -117,9 +121,7 @@ static VP8StatusCode AllocateBuffer(WebPDecBuffer* const buffer) {
       buf->v = output + size + uv_size;
       buf->v_stride = uv_stride;
       buf->v_size = (size_t)uv_size;
-      if (mode == MODE_YUVA) {
-        buf->a = output + size + 2 * uv_size;
-      }
+      buf->a = (mode == MODE_YUVA) ? output + size + 2 * uv_size : NULL;
       buf->a_size = (size_t)a_size;
       buf->a_stride = a_stride;
     } else {  // RGBA initialization

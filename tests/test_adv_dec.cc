@@ -646,4 +646,45 @@ TEST(AdvancedApi, FlipBufferRejectsIntMinStride) {
   }
 }
 
+TEST(AdvancedApi, AllocateDecBufferReallocatesInternalBuffer) {
+  WebPDecBuffer buf;
+  ASSERT_TRUE(WebPInitDecBuffer(&buf));
+
+  // Allocate a flipped YUVA buffer, then reuse directly for RGBA without
+  // unflipping or freeing.
+  WebPDecoderOptions options = {};
+  options.flip = 1;
+  buf.colorspace = MODE_YUVA;
+  ASSERT_EQ(WebPAllocateDecBuffer(16, 12, &options, &buf), VP8_STATUS_OK);
+  EXPECT_LT(buf.u.YUVA.y_stride, 0);
+  ASSERT_NE(buf.private_memory, nullptr);
+
+  buf.colorspace = MODE_RGBA;
+  ASSERT_EQ(WebPAllocateDecBuffer(32, 24, nullptr, &buf), VP8_STATUS_OK);
+  EXPECT_EQ(buf.u.RGBA.rgba, buf.private_memory);
+  EXPECT_EQ(buf.u.RGBA.stride, 32 * 4);
+  EXPECT_EQ(buf.u.RGBA.size, static_cast<size_t>(32 * 4 * 24));
+
+  // On stride overflow, previous private memory is released and the descriptor
+  // union is cleared rather than left pointing at freed storage.
+  EXPECT_EQ(WebPAllocateDecBuffer(1 << 30, 1, nullptr, &buf),
+            VP8_STATUS_INVALID_PARAM);
+  EXPECT_EQ(buf.private_memory, nullptr);
+  EXPECT_EQ(buf.u.RGBA.rgba, nullptr);
+  EXPECT_EQ(buf.u.RGBA.stride, 0);
+  EXPECT_EQ(buf.u.RGBA.size, 0u);
+
+  // INT_MAX width/height in MODE_YUV must compute chroma dimensions without
+  // signed overflow and fail cleanly with VP8_STATUS_OUT_OF_MEMORY.
+  buf.colorspace = MODE_YUV;
+  EXPECT_EQ(WebPAllocateDecBuffer(INT_MAX, 16, nullptr, &buf),
+            VP8_STATUS_OUT_OF_MEMORY);
+  EXPECT_EQ(buf.private_memory, nullptr);
+  EXPECT_EQ(WebPAllocateDecBuffer(16, INT_MAX, nullptr, &buf),
+            VP8_STATUS_OUT_OF_MEMORY);
+  EXPECT_EQ(buf.private_memory, nullptr);
+
+  WebPFreeDecBuffer(&buf);
+}
+
 }  // namespace
