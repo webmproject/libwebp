@@ -99,7 +99,8 @@ struct WebPIDecoder {
   size_t chunk_bytes_left;  // Unreceived bytes remaining in the VP8/VP8L chunk
                             // (0 if chunk_size == CHUNK_SIZE_UNKNOWN).
 
-  int last_mb_y;       // last row reached for intra-mode decoding
+  int last_mb_y;                // last row reached for intra-mode decoding
+  size_t vp8l_header_min_size;  // next size at which to retry VP8L header
   int output_flipped;  // true if params.output was flipped for decoding
 
   InputPositions positions;  // see SaveInputPositions()
@@ -706,9 +707,36 @@ static VP8StatusCode DecodeVP8LHeader(WebPIDecoder* const idec) {
     dec->status = VP8_STATUS_SUSPENDED;
     return ErrorStatusLossless(idec, dec->status);
   }
+  // A failed header attempt is retried from scratch, so retrying after every
+  // small append makes the total work quadratic in the header size (a
+  // meta-Huffman header can be most of the file). Wait until the next retry
+  // threshold is reached; no pixel output is possible before the header
+  // completes.
+  if (HasMoreData(idec) && curr_size < idec->vp8l_header_min_size) {
+    dec->status = VP8_STATUS_SUSPENDED;
+    return ErrorStatusLossless(idec, dec->status);
+  }
 
   if (!VP8LDecodeHeader(dec, io)) {
     if (dec->status == VP8_STATUS_BITSTREAM_ERROR && HasMoreData(idec)) {
+      if (idec->chunk_size != CHUNK_SIZE_UNKNOWN) {
+        // Back off geometrically (1.5x) until the full chunk arrives.
+        const size_t remaining =
+            (idec->chunk_size > curr_size) ? (idec->chunk_size - curr_size) : 0;
+        const size_t growth = (curr_size >> 1) + 1;
+        size_t next_min_size =
+            (growth >= remaining) ? idec->chunk_size : (curr_size + growth);
+        if (dec->min_header_size > next_min_size) {
+          next_min_size = (dec->min_header_size < idec->chunk_size)
+                              ? dec->min_header_size
+                              : idec->chunk_size;
+        }
+        idec->vp8l_header_min_size = next_min_size;
+      } else if (dec->min_header_size > idec->vp8l_header_min_size) {
+        // For raw streams with unknown chunk size, only skip up to a provably
+        // sound lower bound so we never stall waiting for bytes past EOF.
+        idec->vp8l_header_min_size = dec->min_header_size;
+      }
       dec->status = VP8_STATUS_SUSPENDED;
     }
     return ErrorStatusLossless(idec, dec->status);

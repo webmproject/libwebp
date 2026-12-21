@@ -1593,3 +1593,141 @@ TEST(AdvancedApi, IncrementalFlipAllocFailureDoesNotFlipExternalBuffer) {
   ext.ExpectRestored();
   WebPFreeDecBuffer(&ext.config.output);
 }
+
+namespace {
+
+uint8_t ReverseBits8(uint8_t v) {
+  v = static_cast<uint8_t>(((v & 0xf0) >> 4) | ((v & 0x0f) << 4));
+  v = static_cast<uint8_t>(((v & 0xcc) >> 2) | ((v & 0x33) << 2));
+  return static_cast<uint8_t>(((v & 0xaa) >> 1) | ((v & 0x55) << 1));
+}
+
+// Builds a valid 512x256 raw VP8L bitstream with 8,192 all-used 4x4
+// meta-Huffman groups (20 bits per group, ~37 KB header).
+std::vector<uint8_t> BuildLargeMetaHuffmanRawVp8l() {
+  std::vector<uint8_t> bytes;
+  int num_bits = 0;
+  const auto put = [&bytes, &num_bits](uint32_t val, int n) {
+    for (int i = 0; i < n; ++i) {
+      if (num_bits % 8 == 0) bytes.push_back(0);
+      if ((val >> i) & 1) {
+        bytes.back() |= static_cast<uint8_t>(1 << (num_bits % 8));
+      }
+      ++num_bits;
+    }
+  };
+  const auto put_simple1 = [&put](int sym) {
+    put(1, 1);
+    put(0, 1);
+    put(0, 1);
+    put(sym, 1);
+  };
+  const auto put_simple8 = [&put](int sym) {
+    put(1, 1);
+    put(0, 1);
+    put(1, 1);
+    put(sym, 8);
+  };
+  const auto put_flat8 = [&put]() {
+    put(0, 1);
+    put(8, 4);
+    for (int i = 0; i < 11; ++i) put(0, 3);
+    put(1, 3);
+    put(1, 1);
+    put(3, 3);
+    put(254, 8);
+  };
+
+  put(0x2f, 8);
+  put(511, 14);  // width = 512
+  put(255, 14);  // height = 256
+  put(0, 1);
+  put(0, 3);
+  put(0, 1);  // no transforms
+  put(0, 1);  // no color cache
+  put(1, 1);  // meta-Huffman
+  put(0, 3);  // 4x4 tiles (128x64 meta-image = 8,192 groups)
+
+  // 128x64 meta-Huffman sub-image with all 8,192 unique groups [0, 8192).
+  put(0, 1);  // no color cache
+  put_flat8();
+  put_flat8();
+  put_simple1(0);
+  put_simple8(255);
+  put_simple1(0);
+  for (int g = 0; g < 8192; ++g) {
+    put(ReverseBits8(static_cast<uint8_t>(g & 0xff)), 8);
+    put(ReverseBits8(static_cast<uint8_t>((g >> 8) & 0xff)), 8);
+  }
+
+  for (int g = 0; g < 8192; ++g) {
+    put_simple1(g & 1);
+    put_simple1((g >> 1) & 1);
+    put_simple1((g >> 2) & 1);
+    put_simple1(1);
+    put_simple1(0);
+  }
+  return bytes;
+}
+
+}  // namespace
+
+// Verifies incremental decoding of a large meta-Huffman VP8L image (both
+// RIFF-wrapped and raw headerless) in small chunks avoids quadratic header
+// retry overhead and matches one-shot decoding.
+TEST(IDecTest, LosslessLargeMetaHuffmanHeaderIncremental) {
+  const std::vector<uint8_t> raw_vp8l = BuildLargeMetaHuffmanRawVp8l();
+  const uint32_t vp8l_size = static_cast<uint32_t>(raw_vp8l.size());
+  const uint32_t pad = vp8l_size & 1u;
+  const uint32_t riff_size = 12u + vp8l_size + pad;
+  std::vector<uint8_t> riff = {
+      'R',
+      'I',
+      'F',
+      'F',
+      static_cast<uint8_t>(riff_size & 0xff),
+      static_cast<uint8_t>((riff_size >> 8) & 0xff),
+      static_cast<uint8_t>((riff_size >> 16) & 0xff),
+      static_cast<uint8_t>((riff_size >> 24) & 0xff),
+      'W',
+      'E',
+      'B',
+      'P',
+      'V',
+      'P',
+      '8',
+      'L',
+      static_cast<uint8_t>(vp8l_size & 0xff),
+      static_cast<uint8_t>((vp8l_size >> 8) & 0xff),
+      static_cast<uint8_t>((vp8l_size >> 16) & 0xff),
+      static_cast<uint8_t>((vp8l_size >> 24) & 0xff),
+  };
+  riff.insert(riff.end(), raw_vp8l.begin(), raw_vp8l.end());
+  if (pad) riff.push_back(0);
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ASSERT_EQ(WebPDecode(riff.data(), riff.size(), &ref_config), VP8_STATUS_OK);
+
+  // Feed both RIFF-wrapped and raw VP8L streams in small 16-byte chunks.
+  for (bool use_raw : {false, true}) {
+    const std::vector<uint8_t>& stream = use_raw ? raw_vp8l : riff;
+    SCOPED_TRACE(::testing::Message() << "use_raw=" << use_raw);
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    size_t pos = 0;
+    while (pos < stream.size() && status == VP8_STATUS_SUSPENDED) {
+      const size_t chunk = std::min<size_t>(16, stream.size() - pos);
+      status = WebPIAppend(idec, stream.data() + pos, chunk);
+      pos += chunk;
+    }
+    EXPECT_EQ(status, VP8_STATUS_OK);
+    EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
+    WebPIDelete(idec);
+    WebPFreeDecBuffer(&config.output);
+  }
+  WebPFreeDecBuffer(&ref_config.output);
+}

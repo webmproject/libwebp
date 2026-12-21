@@ -78,6 +78,7 @@ struct VP8LDecoder {
   int incremental;         // if true, incremental decoding is expected
   VP8LBitReader saved_br;  // note: could be local variables too
   int saved_last_pixel;
+  size_t min_header_size;  // Lower bound on VP8L bytes needed for header.
 
   int width;
   int height;

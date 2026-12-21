@@ -525,6 +525,22 @@ Error:
   return ok;
 }
 
+// Records a sound lower bound on the VP8L chunk size needed to finish reading
+// 'remaining_groups' Huffman groups (at least 20 bits per group).
+static void UpdateMinHeaderSize(VP8LDecoder* const dec, int remaining_groups) {
+  if (remaining_groups > 0) {
+    const uint64_t consumed_bytes =
+        (dec->br.pos > sizeof(dec->br.val))
+            ? (uint64_t)(dec->br.pos - sizeof(dec->br.val))
+            : 0;
+    const uint64_t needed =
+        consumed_bytes + ((uint64_t)remaining_groups * 20 + 7) / 8;
+    if (CheckSizeOverflow(needed) && (size_t)needed > dec->min_header_size) {
+      dec->min_header_size = (size_t)needed;
+    }
+  }
+}
+
 int ReadHuffmanCodesHelper(
     int color_cache_bits, int num_htree_groups, int num_htree_groups_max,
     const int* const WEBP_COUNTED_BY_OR_NULL(num_htree_groups_max) mapping,
@@ -547,6 +563,7 @@ int ReadHuffmanCodesHelper(
   // bitstream (20 bits per group).
   if ((uint64_t)(dec->br.len - dec->br.pos) * 8 + VP8L_LBITS <
       (uint64_t)num_htree_groups_max * 20) {
+    UpdateMinHeaderSize(dec, num_htree_groups_max);
     VP8LSetError(dec, VP8_STATUS_BITSTREAM_ERROR);
     goto Error;
   }
@@ -582,6 +599,9 @@ int ReadHuffmanCodesHelper(
         // Passing in NULL so that nothing gets filled.
         if (!ReadHuffmanCode(alphabet_size, dec, code_lengths,
                              max_alphabet_size, NULL)) {
+          if (dec->br.eos) {
+            UpdateMinHeaderSize(dec, num_htree_groups_max - i - 1);
+          }
           goto Error;
         }
       }
@@ -602,6 +622,9 @@ int ReadHuffmanCodesHelper(
                                max_alphabet_size, huffman_tables);
         htrees[j] = huffman_tables->curr_segment->curr_table;
         if (size == 0) {
+          if (dec->br.eos) {
+            UpdateMinHeaderSize(dec, num_htree_groups_max - i - 1);
+          }
           goto Error;
         }
         if (is_trivial_literal && kLiteralMap[j] == 1) {
@@ -2166,6 +2189,7 @@ int VP8LDecodeHeader(VP8LDecoder* const dec, VP8Io* const io) {
 
   dec->io = io;
   dec->status = VP8_STATUS_OK;
+  dec->min_header_size = 0;
   {
     const uint8_t* WEBP_BIDI_INDEXABLE const bounded_data =
         WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, io->data,
