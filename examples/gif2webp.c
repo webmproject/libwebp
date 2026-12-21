@@ -310,6 +310,7 @@ int main(int argc, const char* argv[]) {
         if (!DGifGetImageDesc(gif)) goto End;
 
         if (frame_number == 0) {
+          int fixed_canvas_size = 0;
           if (verbose) {
             printf("Canvas screen: %d x %d\n", gif->SWidth, gif->SHeight);
           }
@@ -320,13 +321,20 @@ int main(int argc, const char* argv[]) {
             image_desc->Top = 0;
             gif->SWidth = image_desc->Width;
             gif->SHeight = image_desc->Height;
-            if (gif->SWidth <= 0 || gif->SHeight <= 0) {
-              goto End;
-            }
-            if (verbose) {
-              printf("Fixed canvas screen dimension to: %d x %d\n", gif->SWidth,
-                     gif->SHeight);
-            }
+            fixed_canvas_size = 1;
+          }
+          if (gif->SWidth <= 0 || gif->SHeight <= 0 ||
+              gif->SWidth > WEBP_MAX_DIMENSION ||
+              gif->SHeight > WEBP_MAX_DIMENSION) {
+            fprintf(stderr,
+                    "Invalid canvas dimension: %d x %d (max: %d x %d).\n",
+                    gif->SWidth, gif->SHeight, WEBP_MAX_DIMENSION,
+                    WEBP_MAX_DIMENSION);
+            goto End;
+          }
+          if (fixed_canvas_size && verbose) {
+            printf("Fixed canvas screen dimension to: %d x %d\n", gif->SWidth,
+                   gif->SHeight);
           }
           // Allocate current buffer.
           frame.width = gif->SWidth;
