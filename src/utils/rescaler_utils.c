@@ -46,7 +46,10 @@ int WebPRescalerNeeds64Bit(int src_width, int src_height, int dst_width,
     const uint64_t num_rows =
         ((uint64_t)src_height + dst_height - 1) / dst_height + 1;
     const uint64_t max_accum = max_row_contrib * num_rows;
-    return max_accum > UINT_MAX;
+    // Use INT_MAX rather than UINT_MAX so the 32-bit accumulator fits in signed
+    // int32_t, allowing RescalerExportRowShrink_NEON to keep using faster
+    // signed vqrdmulhq_s32/vqdmulhq_s32 without overflow.
+    return max_accum > INT_MAX;
   }
   return 0;
 }

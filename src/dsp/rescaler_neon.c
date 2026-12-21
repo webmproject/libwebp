@@ -17,6 +17,7 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <limits.h>
 
 #include "src/dsp/neon.h"
 #include "src/utils/rescaler_utils.h"
@@ -38,7 +39,11 @@
 
 #if (WEBP_RESCALER_RFIX == 32)
 #define MAKE_HALF_CST(C) vdupq_n_s32((int32_t)((C) >> 1))
-// note: B is actually scale>>1. See MAKE_HALF_CST
+// Note: B is actually scale >> 1 (see MAKE_HALF_CST). Signed 32-bit
+// multiply-high is safe without overflow because WebPRescalerNeeds64Bit()
+// routes vertical shrink accumulations above INT_MAX to the 64-bit path, and
+// RescalerExportRowExpand_NEON falls back to the unsigned scalar loop if frow
+// can exceed INT_MAX.
 #define MULT_FIX(A, B) \
   vreinterpretq_u32_s32(vqrdmulhq_s32(vreinterpretq_s32_u32((A)), (B)))
 #define MULT_FIX_FLOOR(A, B) \
@@ -66,7 +71,13 @@ static void RescalerExportRowExpand_NEON(WebPRescaler* const wrk) {
   uint8_t* const dst = wrk->dst;
   rescaler_t* const irow = wrk->irow;
   const int x_out_max = wrk->dst_width * wrk->num_channels;
-  const int max_span = x_out_max & ~7;
+  // Signed vqrdmulhq_s32 requires frow/irow values <= INT_MAX. For extreme
+  // horizontal dimensions where max(frow) can exceed INT_MAX, fall back to the
+  // unsigned 64-bit scalar loop below.
+  const int max_span =
+      ((uint64_t)255 * wrk->x_add + (uint64_t)wrk->dst_width / 2 > INT_MAX)
+          ? 0
+          : (x_out_max & ~7);
   const rescaler_t* const frow = wrk->frow;
   const uint32_t fy_scale = wrk->fy_scale;
   const int32x4_t fy_scale_half = MAKE_HALF_CST(fy_scale);

@@ -367,18 +367,20 @@ TEST(Rescaling, GetScaledDimensionsInvalidInputs) {
 }
 
 TEST_P(RescalingTest, Needs64BitHorizontalRounding) {
-  // 16368x1029 -> 501x1: 255 * 16368 * 1029 = 4,294,881,360 <= UINT32_MAX,
+  // 16383x513 -> 639x1: 255 * 16383 * 514 = 2,147,319,810 <= INT32_MAX,
   // but MULT_FIX rounding in WebPRescalerImportRowShrink adds up to
-  // dst_width / 2 per row (e.g., frow[48] = 255 * 16368 + 249 = 4,174,089),
-  // so 1029 rows reach 4,295,137,581 > UINT32_MAX.
+  // dst_width / 2 per row (+319), pushing 514 rows to 2,147,483,776 > INT_MAX.
+  RescaleConstantPlaneTest(16383, 513, 639, 1);
+  // Also keep the UINT32_MAX boundary case: 16368x1029 -> 501x1.
   RescaleConstantPlaneTest(16368, 1029, 501, 1);
 }
 
 TEST_P(RescalingTest, Needs64BitVerticalCarryOver) {
-  // 16368x3086 -> 1x3: ceil(3086 / 3) = 1029 and 255 * 16368 * 1029 <=
-  // UINT32_MAX, but output row 1 starts with vertical carry-over frac =
-  // 1,391,279 from row 0 and imports another 1029 full rows, reaching
-  // 4,296,272,639 > UINT32_MAX.
+  // 16368x1540 -> 1x3: ceil(1540 / 3) = 514 and 255 * 16368 * 514 <=
+  // INT32_MAX, but vertical carry-over adds up to one extra row (515 rows =
+  // 2,149,527,600 > INT32_MAX).
+  RescaleConstantPlaneTest(16368, 1540, 1, 3);
+  // Also keep the UINT32_MAX boundary case: 16368x3086 -> 1x3.
   RescaleConstantPlaneTest(16368, 3086, 1, 3);
 }
 
@@ -396,27 +398,29 @@ void ExpectRescalerParity(const std::vector<uint8_t>& opt,
 }
 
 TEST_P(RescalingTest, LargeShrinkConstantRowAndExpandParity) {
-  // 16383x800 -> 8x1 with constant value 180 uses the 32-bit accumulator
-  // (max_accum <= UINT32_MAX), reaches irow = 2,359,152,000 > INT32_MAX, and
-  // executes the 8-wide SIMD export loop (dst_width * num_channels >= 8).
-  // Compare pure C (kCPUInfos[0]) against the parameterized SIMD target.
-  // NEON uses signed vqrdmulhq_s32/vqdmulhq_s32 with scale >> 1, which
-  // overflows above INT32_MAX and may differ by +/- 1 from C.
+  // NEON uses signed vqrdmulhq_s32/vqdmulhq_s32 with scale >> 1, which may
+  // differ by +/- 1 from C.
 #if defined(WEBP_HAVE_NEON)
   const bool is_neon =
       WEBP_NEON_OMIT_C_CODE || (GetParam() != nullptr && GetParam()(kNEON));
 #else
   const bool is_neon = false;
 #endif
-  ASSERT_EQ(WebPRescalerNeeds64Bit(16383, 800, 8, 1), 0);
-  if (!is_neon) {
+  // 16383x800 -> 8x1 with constant value 180 reaches irow = 2,359,152,000 >
+  // INT32_MAX (while <= UINT32_MAX). WebPRescalerNeeds64Bit() routes this to
+  // the 64-bit path so signed NEON vqrdmulhq_s32 cannot overflow.
+  ASSERT_NE(WebPRescalerNeeds64Bit(16383, 800, 8, 1), 0);
+  // 16383x500 -> 8x1 stays below INT32_MAX and exercises the 8-wide 32-bit
+  // SIMD export loop (dst_width * num_channels >= 8).
+  ASSERT_EQ(WebPRescalerNeeds64Bit(16383, 500, 8, 1), 0);
+  for (int src_height : {800, 500}) {
     for (int num_channels : {1, 4}) {
       const std::vector<uint8_t> src_row(16383 * num_channels, 180);
       const std::vector<uint8_t> dst_c =
-          RunRescalerSingleRow(16383, 800, 8, 1, num_channels, src_row,
+          RunRescalerSingleRow(16383, src_height, 8, 1, num_channels, src_row,
                                /*cpu_info=*/kCPUInfos[0], /*force_c_dsp=*/true);
       const std::vector<uint8_t> dst_opt =
-          RunRescalerSingleRow(16383, 800, 8, 1, num_channels, src_row,
+          RunRescalerSingleRow(16383, src_height, 8, 1, num_channels, src_row,
                                /*cpu_info=*/GetParam());
       ASSERT_EQ(dst_c.size(), static_cast<size_t>(8 * num_channels));
       EXPECT_EQ(dst_opt, dst_c);
@@ -439,8 +443,8 @@ TEST_P(RescalingTest, LargeShrinkConstantRowAndExpandParity) {
 
   // 2 -> 2172 has x_add = 2171 (odd fy_scale = 0x1e2fdf). With {237, 238},
   // index 1086 (inside the 8-wide SIMD loop) has frow[1086] = 515613, which
-  // sits just above a half-integer boundary and catches dropping the LSB of
-  // fy_scale (238 in C vs. 237 with fy_scale >> 1).
+  // sits just above a half-integer boundary (238 in C; 237 in NEON because
+  // vqrdmulhq_s32 shifts fy_scale >> 1).
   const std::vector<uint8_t> boundary_row = {237, 238};
   for (int src_h : {1, 2}) {
     const int dst_h = src_h * 2;
@@ -454,6 +458,27 @@ TEST_P(RescalingTest, LargeShrinkConstantRowAndExpandParity) {
     ExpectRescalerParity(boundary_opt, boundary_c, is_neon);
   }
   // Restore the fixture's CPU dispatch in case subsequent checks rely on it.
+  VP8GetCPUInfo = GetParam();
+}
+
+TEST_P(RescalingTest, LargeExpandFrowAboveIntMax) {
+  // 9,000,000x2 -> 8x3 with constant value 240 triggers vertical expand
+  // (both y_accum == 0 and y_accum != 0) with frow[x] = 2,160,000,000 >
+  // INT32_MAX (<= UINT32_MAX) and x_out_max == 8. RescalerExportRowExpand_NEON
+  // must fall back to the unsigned scalar path instead of overflowing signed
+  // vqrdmulhq_s32 (which would saturate to 255).
+  const std::vector<uint8_t> src_row(9000000, 240);
+  const std::vector<uint8_t> dst_c =
+      RunRescalerSingleRow(9000000, 2, 8, 3, 1, src_row,
+                           /*cpu_info=*/kCPUInfos[0], /*force_c_dsp=*/true);
+  const std::vector<uint8_t> dst_opt =
+      RunRescalerSingleRow(9000000, 2, 8, 3, 1, src_row,
+                           /*cpu_info=*/GetParam());
+  ASSERT_EQ(dst_c.size(), static_cast<size_t>(8 * 3));
+  EXPECT_EQ(dst_opt, dst_c);
+  for (uint8_t v : dst_opt) {
+    EXPECT_EQ(v, 240);
+  }
   VP8GetCPUInfo = GetParam();
 }
 
