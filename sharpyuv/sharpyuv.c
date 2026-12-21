@@ -23,7 +23,10 @@
 #include "./sharpyuv_cpu.h"
 #include "./sharpyuv_dsp.h"
 #include "./sharpyuv_gamma.h"
+#include "src/utils/bounds_safety.h"
 #include "webp/types.h"
+
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
 
 //------------------------------------------------------------------------------
 
@@ -68,7 +71,8 @@ static uint32_t ScaleDown(uint16_t a, uint16_t b, uint16_t c, uint16_t d,
                                transfer_type);
 }
 
-static WEBP_INLINE void UpdateW(const fixed_y_t* src, fixed_y_t* dst, int w,
+static WEBP_INLINE void UpdateW(const fixed_y_t* WEBP_COUNTED_BY(3 * w) src,
+                                fixed_y_t* WEBP_COUNTED_BY(w) dst, int w,
                                 int bit_depth,
                                 SharpYuvTransferFunctionType transfer_type) {
   const size_t w_size = (size_t)w;
@@ -96,8 +100,10 @@ static WEBP_INLINE void UpdateW(const fixed_y_t* src, fixed_y_t* dst, int w,
   } while (++i < w);
 }
 
-static void UpdateChroma(const fixed_y_t* src1, const fixed_y_t* src2,
-                         fixed_t* dst, int uv_w, int bit_depth,
+static void UpdateChroma(const fixed_y_t* WEBP_COUNTED_BY(6 * uv_w) src1,
+                         const fixed_y_t* WEBP_COUNTED_BY(6 * uv_w) src2,
+                         fixed_t* WEBP_COUNTED_BY(3 * uv_w) dst, int uv_w,
+                         int bit_depth,
                          SharpYuvTransferFunctionType transfer_type) {
   const size_t uv_w_size = (size_t)uv_w;
   int i = 0;
@@ -113,26 +119,28 @@ static void UpdateChroma(const fixed_y_t* src1, const fixed_y_t* src2,
     return;
   }
   do {
-    const int r = ScaleDown(src1[0 * uv_w_size + 0], src1[0 * uv_w_size + 1],
-                            src2[0 * uv_w_size + 0], src2[0 * uv_w_size + 1],
-                            bit_depth, transfer_type);
-    const int g = ScaleDown(src1[2 * uv_w_size + 0], src1[2 * uv_w_size + 1],
-                            src2[2 * uv_w_size + 0], src2[2 * uv_w_size + 1],
-                            bit_depth, transfer_type);
-    const int b = ScaleDown(src1[4 * uv_w_size + 0], src1[4 * uv_w_size + 1],
-                            src2[4 * uv_w_size + 0], src2[4 * uv_w_size + 1],
-                            bit_depth, transfer_type);
+    const size_t x = 2 * (size_t)i;
+    const int r =
+        ScaleDown(src1[0 * uv_w_size + x], src1[0 * uv_w_size + x + 1],
+                  src2[0 * uv_w_size + x], src2[0 * uv_w_size + x + 1],
+                  bit_depth, transfer_type);
+    const int g =
+        ScaleDown(src1[2 * uv_w_size + x], src1[2 * uv_w_size + x + 1],
+                  src2[2 * uv_w_size + x], src2[2 * uv_w_size + x + 1],
+                  bit_depth, transfer_type);
+    const int b =
+        ScaleDown(src1[4 * uv_w_size + x], src1[4 * uv_w_size + x + 1],
+                  src2[4 * uv_w_size + x], src2[4 * uv_w_size + x + 1],
+                  bit_depth, transfer_type);
     const int W = SharpYuvRGBToGray(r, g, b);
-    dst[0 * uv_w_size] = (fixed_t)(r - W);
-    dst[1 * uv_w_size] = (fixed_t)(g - W);
-    dst[2 * uv_w_size] = (fixed_t)(b - W);
-    dst += 1;
-    src1 += 2;
-    src2 += 2;
+    dst[0 * uv_w_size + i] = (fixed_t)(r - W);
+    dst[1 * uv_w_size + i] = (fixed_t)(g - W);
+    dst[2 * uv_w_size + i] = (fixed_t)(b - W);
   } while (++i < uv_w);
 }
 
-static void StoreGray(const fixed_y_t* rgb, fixed_y_t* y, int w) {
+static void StoreGray(const fixed_y_t* WEBP_COUNTED_BY(3 * w) rgb,
+                      fixed_y_t* WEBP_COUNTED_BY(w) y, int w) {
   const size_t w_size = (size_t)w;
   int i = 0;
   assert(w > 0);
@@ -157,22 +165,24 @@ static WEBP_INLINE int Shift(int v, int shift) {
 
 static void ImportOneRow(const uint8_t* const r_ptr, const uint8_t* const g_ptr,
                          const uint8_t* const b_ptr, int rgb_step,
-                         int rgb_bit_depth, int pic_width,
-                         fixed_y_t* WEBP_RESTRICT const dst) {
+                         int rgb_bit_depth, int pic_width, int w,
+                         fixed_y_t* WEBP_RESTRICT const WEBP_COUNTED_BY(3 * w)
+                             dst) {
   // Convert the rgb_step from a number of bytes to a number of uint8_t or
   // uint16_t values depending the bit depth.
   const int step = (rgb_bit_depth > 8) ? rgb_step / 2 : rgb_step;
-  const size_t w = (size_t)((pic_width + 1) & ~1);
+  const size_t w_size = (size_t)w;
   const int shift = GetPrecisionShift(rgb_bit_depth);
   const int max_val = (1 << rgb_bit_depth) - 1;
   int i = 0;
+  assert(w == ((pic_width + 1) & ~1));
 
   if (rgb_bit_depth == 8) {
     do {
       const ptrdiff_t off = (ptrdiff_t)i * step;
-      dst[i + 0 * w] = Shift(r_ptr[off], shift);
-      dst[i + 1 * w] = Shift(g_ptr[off], shift);
-      dst[i + 2 * w] = Shift(b_ptr[off], shift);
+      dst[i + 0 * w_size] = Shift(r_ptr[off], shift);
+      dst[i + 1 * w_size] = Shift(g_ptr[off], shift);
+      dst[i + 2 * w_size] = Shift(b_ptr[off], shift);
     } while (++i < pic_width);
   } else if (rgb_bit_depth < 16) {
     do {
@@ -180,9 +190,9 @@ static void ImportOneRow(const uint8_t* const r_ptr, const uint8_t* const g_ptr,
       int r = ((const uint16_t*)r_ptr)[off];
       int g = ((const uint16_t*)g_ptr)[off];
       int b = ((const uint16_t*)b_ptr)[off];
-      dst[i + 0 * w] = Shift(r > max_val ? max_val : r, shift);
-      dst[i + 1 * w] = Shift(g > max_val ? max_val : g, shift);
-      dst[i + 2 * w] = Shift(b > max_val ? max_val : b, shift);
+      dst[i + 0 * w_size] = Shift(r > max_val ? max_val : r, shift);
+      dst[i + 1 * w_size] = Shift(g > max_val ? max_val : g, shift);
+      dst[i + 2 * w_size] = Shift(b > max_val ? max_val : b, shift);
     } while (++i < pic_width);
   } else {  // rgb_bit_depth == 16
     do {
@@ -190,49 +200,52 @@ static void ImportOneRow(const uint8_t* const r_ptr, const uint8_t* const g_ptr,
       int r = ((const uint16_t*)r_ptr)[off];
       int g = ((const uint16_t*)g_ptr)[off];
       int b = ((const uint16_t*)b_ptr)[off];
-      dst[i + 0 * w] = Shift(r, shift);
-      dst[i + 1 * w] = Shift(g, shift);
-      dst[i + 2 * w] = Shift(b, shift);
+      dst[i + 0 * w_size] = Shift(r, shift);
+      dst[i + 1 * w_size] = Shift(g, shift);
+      dst[i + 2 * w_size] = Shift(b, shift);
     } while (++i < pic_width);
   }
 
   if (pic_width & 1) {  // replicate rightmost pixel
-    dst[pic_width + 0 * w] = dst[pic_width + 0 * w - 1];
-    dst[pic_width + 1 * w] = dst[pic_width + 1 * w - 1];
-    dst[pic_width + 2 * w] = dst[pic_width + 2 * w - 1];
+    dst[pic_width + 0 * w_size] = dst[pic_width + 0 * w_size - 1];
+    dst[pic_width + 1 * w_size] = dst[pic_width + 1 * w_size - 1];
+    dst[pic_width + 2 * w_size] = dst[pic_width + 2 * w_size - 1];
   }
 }
 
-static void InterpolateTwoRows(const fixed_y_t* const best_y,
-                               const fixed_t* prev_uv, const fixed_t* cur_uv,
-                               const fixed_t* next_uv, int w, fixed_y_t* out1,
-                               fixed_y_t* out2, int bit_depth) {
+static void InterpolateTwoRows(
+    const fixed_y_t* const WEBP_COUNTED_BY(2 * w) best_y,
+    const fixed_t* WEBP_COUNTED_BY(3 * (w >> 1)) prev_uv,
+    const fixed_t* WEBP_COUNTED_BY(3 * (w >> 1)) cur_uv,
+    const fixed_t* WEBP_COUNTED_BY(3 * (w >> 1)) next_uv, int w,
+    fixed_y_t* WEBP_COUNTED_BY(3 * w) out1,
+    fixed_y_t* WEBP_COUNTED_BY(3 * w) out2, int bit_depth) {
   const size_t w_size = (size_t)w;
   const size_t uv_w = (size_t)(w >> 1);
   const int len = (w - 1) >> 1;  // length to filter
-  int k = 3;
-  while (k-- > 0) {  // process each R/G/B segments in turn
+  int k;
+  for (k = 0; k < 3; ++k) {  // process each R/G/B segments in turn
+    const size_t off = (size_t)k * w_size;
+    const size_t uv_off = (size_t)k * uv_w;
     // special boundary case for i==0
-    out1[0] = Filter2(cur_uv[0], prev_uv[0], best_y[0], bit_depth);
-    out2[0] = Filter2(cur_uv[0], next_uv[0], best_y[w_size], bit_depth);
+    out1[off] = Filter2(cur_uv[uv_off], prev_uv[uv_off], best_y[0], bit_depth);
+    out2[off] =
+        Filter2(cur_uv[uv_off], next_uv[uv_off], best_y[w_size], bit_depth);
 
-    SharpYuvFilterRow(cur_uv, prev_uv, len, best_y + 0 + 1, out1 + 1,
-                      bit_depth);
-    SharpYuvFilterRow(cur_uv, next_uv, len, best_y + w_size + 1, out2 + 1,
-                      bit_depth);
+    SharpYuvFilterRow(cur_uv + uv_off, prev_uv + uv_off, len, best_y + 0 + 1,
+                      out1 + off + 1, bit_depth);
+    SharpYuvFilterRow(cur_uv + uv_off, next_uv + uv_off, len,
+                      best_y + w_size + 1, out2 + off + 1, bit_depth);
 
     // special boundary case for i == w - 1 when w is even
     if (!(w & 1)) {
-      out1[w_size - 1] = Filter2(cur_uv[uv_w - 1], prev_uv[uv_w - 1],
-                                 best_y[w_size - 1 + 0], bit_depth);
-      out2[w_size - 1] = Filter2(cur_uv[uv_w - 1], next_uv[uv_w - 1],
-                                 best_y[w_size - 1 + w_size], bit_depth);
+      out1[off + w_size - 1] =
+          Filter2(cur_uv[uv_off + uv_w - 1], prev_uv[uv_off + uv_w - 1],
+                  best_y[w_size - 1 + 0], bit_depth);
+      out2[off + w_size - 1] =
+          Filter2(cur_uv[uv_off + uv_w - 1], next_uv[uv_off + uv_w - 1],
+                  best_y[w_size - 1 + w_size], bit_depth);
     }
-    out1 += w_size;
-    out2 += w_size;
-    prev_uv += uv_w;
-    cur_uv += uv_w;
-    next_uv += uv_w;
   }
 }
 
@@ -294,11 +307,13 @@ static int SafeMulSize(size_t a, size_t b, size_t* out) {
   return 1;
 }
 
-static void* SafeMalloc(uint64_t nmemb, size_t size) {
+static void* WEBP_SIZED_BY_OR_NULL(nmemb* size)
+    SafeMalloc(uint64_t nmemb, size_t size) {
   size_t total_size;
   if (nmemb != (size_t)nmemb) return NULL;
   if (!SafeMulSize((size_t)nmemb, size, &total_size)) return NULL;
-  return malloc(total_size);
+  return WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(void*, malloc(total_size),
+                                          total_size);
 }
 
 static int DoSharpArgbToYuv(const uint8_t* r_ptr, const uint8_t* g_ptr,
@@ -326,11 +341,17 @@ static int DoSharpArgbToYuv(const uint8_t* r_ptr, const uint8_t* g_ptr,
   size_t tmp_buffer_size, best_y_base_size, target_y_base_size;
   size_t best_rgb_y_size, best_uv_base_size, target_uv_base_size;
   size_t best_rgb_uv_size, total_nmemb, total_bytes;
-  fixed_y_t* tmp_buffer = NULL;
-  fixed_y_t *best_y_base, *target_y_base, *best_rgb_y;
-  fixed_t *best_uv_base, *target_uv_base, *best_rgb_uv;
-  fixed_y_t *best_y, *target_y;
-  fixed_t *best_uv, *target_uv;
+  fixed_y_t* WEBP_BIDI_INDEXABLE tmp_buffer = NULL;
+  fixed_y_t* WEBP_BIDI_INDEXABLE best_y_base;
+  fixed_y_t* WEBP_BIDI_INDEXABLE target_y_base;
+  fixed_y_t* WEBP_BIDI_INDEXABLE best_rgb_y;
+  fixed_t* WEBP_BIDI_INDEXABLE best_uv_base;
+  fixed_t* WEBP_BIDI_INDEXABLE target_uv_base;
+  fixed_t* WEBP_BIDI_INDEXABLE best_rgb_uv;
+  fixed_y_t* WEBP_BIDI_INDEXABLE best_y;
+  fixed_y_t* WEBP_BIDI_INDEXABLE target_y;
+  fixed_t* WEBP_BIDI_INDEXABLE best_uv;
+  fixed_t* WEBP_BIDI_INDEXABLE target_uv;
   uint64_t diff_y_threshold;
   int ok;
   assert(w > 0);
@@ -382,14 +403,14 @@ static int DoSharpArgbToYuv(const uint8_t* r_ptr, const uint8_t* g_ptr,
   // Import RGB samples to W/RGB representation.
   for (j = 0; j < height; j += 2) {
     const int is_last_row = (j == height - 1);
-    fixed_y_t* const src1 = tmp_buffer;
-    fixed_y_t* const src2 = tmp_buffer + three_w;
+    fixed_y_t* WEBP_BIDI_INDEXABLE const src1 = tmp_buffer;
+    fixed_y_t* WEBP_BIDI_INDEXABLE const src2 = tmp_buffer + three_w;
 
     // prepare two rows of input
-    ImportOneRow(r_ptr, g_ptr, b_ptr, rgb_step, rgb_bit_depth, width, src1);
+    ImportOneRow(r_ptr, g_ptr, b_ptr, rgb_step, rgb_bit_depth, width, w, src1);
     if (!is_last_row) {
       ImportOneRow(r_ptr + rgb_stride, g_ptr + rgb_stride, b_ptr + rgb_stride,
-                   rgb_step, rgb_bit_depth, width, src2);
+                   rgb_step, rgb_bit_depth, width, w, src2);
     } else {
       memcpy(src2, src1, three_w_bytes);
     }
@@ -416,8 +437,8 @@ static int DoSharpArgbToYuv(const uint8_t* r_ptr, const uint8_t* g_ptr,
 
   // Iterate and resolve clipping conflicts.
   for (iter = 0; iter < kNumIterations; ++iter) {
-    const fixed_t* cur_uv = best_uv_base;
-    const fixed_t* prev_uv = best_uv_base;
+    const fixed_t* WEBP_BIDI_INDEXABLE cur_uv = best_uv_base;
+    const fixed_t* WEBP_BIDI_INDEXABLE prev_uv = best_uv_base;
     uint64_t diff_y_sum = 0;
 
     best_y = best_y_base;
@@ -426,10 +447,11 @@ static int DoSharpArgbToYuv(const uint8_t* r_ptr, const uint8_t* g_ptr,
     target_uv = target_uv_base;
     j = 0;
     do {
-      fixed_y_t* const src1 = tmp_buffer;
-      fixed_y_t* const src2 = tmp_buffer + three_w;
+      fixed_y_t* WEBP_BIDI_INDEXABLE const src1 = tmp_buffer;
+      fixed_y_t* WEBP_BIDI_INDEXABLE const src2 = tmp_buffer + three_w;
       {
-        const fixed_t* const next_uv = cur_uv + ((j < h - 2) ? three_uv_w : 0);
+        const fixed_t* WEBP_BIDI_INDEXABLE const next_uv =
+            cur_uv + ((j < h - 2) ? three_uv_w : 0);
         InterpolateTwoRows(best_y, prev_uv, cur_uv, next_uv, w, src1, src2,
                            y_bit_depth);
         prev_uv = cur_uv;
@@ -527,11 +549,16 @@ void SharpYuvInit(VP8CPUInfo cpu_info_func) {
   UNLOCK_ACCESS_AND_RETURN;
 }
 
-int SharpYuvConvert(const void* r_ptr, const void* g_ptr, const void* b_ptr,
-                    int rgb_step, int rgb_stride, int rgb_bit_depth,
-                    void* y_ptr, int y_stride, void* u_ptr, int u_stride,
-                    void* v_ptr, int v_stride, int yuv_bit_depth, int width,
-                    int height, const SharpYuvConversionMatrix* yuv_matrix) {
+// The exported functions below keep the __single pointers that sharpyuv.h
+// declares.
+int SharpYuvConvert(const void* WEBP_SINGLE r_ptr,
+                    const void* WEBP_SINGLE g_ptr,
+                    const void* WEBP_SINGLE b_ptr, int rgb_step, int rgb_stride,
+                    int rgb_bit_depth, void* WEBP_SINGLE y_ptr, int y_stride,
+                    void* WEBP_SINGLE u_ptr, int u_stride,
+                    void* WEBP_SINGLE v_ptr, int v_stride, int yuv_bit_depth,
+                    int width, int height,
+                    const SharpYuvConversionMatrix* WEBP_SINGLE yuv_matrix) {
   SharpYuvOptions options;
   if (!SharpYuvOptionsInit(yuv_matrix, &options)) return 0;
   return SharpYuvConvertWithOptions(
@@ -539,8 +566,9 @@ int SharpYuvConvert(const void* r_ptr, const void* g_ptr, const void* b_ptr,
       u_ptr, u_stride, v_ptr, v_stride, yuv_bit_depth, width, height, &options);
 }
 
-int SharpYuvOptionsInitInternal(const SharpYuvConversionMatrix* yuv_matrix,
-                                SharpYuvOptions* options, int version) {
+int SharpYuvOptionsInitInternal(
+    const SharpYuvConversionMatrix* WEBP_SINGLE yuv_matrix,
+    SharpYuvOptions* WEBP_SINGLE options, int version) {
   const int major = (version >> 24);
   const int minor = (version >> 16) & 0xff;
   if (options == NULL || yuv_matrix == NULL ||
@@ -554,12 +582,15 @@ int SharpYuvOptionsInitInternal(const SharpYuvConversionMatrix* yuv_matrix,
   return 1;
 }
 
-int SharpYuvConvertWithOptions(const void* r_ptr, const void* g_ptr,
-                               const void* b_ptr, int rgb_step, int rgb_stride,
-                               int rgb_bit_depth, void* y_ptr, int y_stride,
-                               void* u_ptr, int u_stride, void* v_ptr,
-                               int v_stride, int yuv_bit_depth, int width,
-                               int height, const SharpYuvOptions* options) {
+int SharpYuvConvertWithOptions(const void* WEBP_SINGLE r_ptr,
+                               const void* WEBP_SINGLE g_ptr,
+                               const void* WEBP_SINGLE b_ptr, int rgb_step,
+                               int rgb_stride, int rgb_bit_depth,
+                               void* WEBP_SINGLE y_ptr, int y_stride,
+                               void* WEBP_SINGLE u_ptr, int u_stride,
+                               void* WEBP_SINGLE v_ptr, int v_stride,
+                               int yuv_bit_depth, int width, int height,
+                               const SharpYuvOptions* WEBP_SINGLE options) {
   const SharpYuvConversionMatrix* yuv_matrix;
   SharpYuvTransferFunctionType transfer_type;
   SharpYuvConversionMatrix scaled_matrix;
@@ -636,7 +667,7 @@ int SharpYuvConvertWithOptions(const void* r_ptr, const void* g_ptr,
   // Add scaling factor to go from rgb_bit_depth to yuv_bit_depth, to the
   // rgb->yuv conversion matrix.
   if (rgb_bit_depth == yuv_bit_depth) {
-    memcpy(&scaled_matrix, yuv_matrix, sizeof(scaled_matrix));
+    WEBP_UNSAFE_MEMCPY(&scaled_matrix, yuv_matrix, sizeof(scaled_matrix));
   } else {
     int i;
     for (i = 0; i < 3; ++i) {

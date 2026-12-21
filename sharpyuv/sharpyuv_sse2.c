@@ -20,6 +20,8 @@
 #include "src/dsp/cpu.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 static uint16_t clip_SSE2(int v, int max) {
   return (v < 0) ? 0 : (v > max) ? max : (uint16_t)v;
 }

@@ -24,6 +24,8 @@
 #include "src/dsp/cpu.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 //-----------------------------------------------------------------------------
 
 #if !WEBP_NEON_OMIT_C_CODE

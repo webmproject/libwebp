@@ -19,6 +19,8 @@
 #include "./sharpyuv.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 // Gamma correction compensates loss of resolution during chroma subsampling.
 // Size of pre-computed table for converting from gamma to linear.
 #define GAMMA_TO_LINEAR_TAB_BITS 10
@@ -120,9 +122,9 @@ static WEBP_INLINE int Shift(int v, int shift) {
   return (shift >= 0) ? (v << shift) : (v >> -shift);
 }
 
-static WEBP_INLINE uint32_t FixedPointInterpolation(int v, const uint32_t* tab,
-                                                    int tab_pos_shift_right,
-                                                    int tab_value_shift) {
+static WEBP_INLINE uint32_t FixedPointInterpolation(
+    int v, const uint32_t* WEBP_COUNTED_BY(tab_size) tab, int tab_size,
+    int tab_pos_shift_right, int tab_value_shift) {
   const uint32_t tab_pos = Shift(v, -tab_pos_shift_right);
   // fractional part, in 'tab_pos_shift' fixed-point precision
   const uint32_t x = v - (tab_pos << tab_pos_shift_right);  // fractional part
@@ -134,24 +136,30 @@ static WEBP_INLINE uint32_t FixedPointInterpolation(int v, const uint32_t* tab,
   const int half =
       (tab_pos_shift_right > 0) ? 1 << (tab_pos_shift_right - 1) : 0;
   const uint32_t result = v0 + ((v2 + half) >> tab_pos_shift_right);
+  (void)tab_size;  // only read by -fbounds-safety
   return result;
 }
 
-static uint32_t ToLinear(uint16_t v, int bit_depth, const uint32_t* tab) {
+static uint32_t ToLinear(
+    uint16_t v, int bit_depth,
+    const uint32_t* WEBP_COUNTED_BY(GAMMA_TO_LINEAR_TAB_SIZE + 2) tab) {
   const int shift = GAMMA_TO_LINEAR_TAB_BITS - bit_depth;
   assert(v <= ((1 << bit_depth) - 1));
   if (shift >= 0) {
     // shift == 0 is a direct lookup, no need for interpolation
     return tab[v << shift];
   }
-  return FixedPointInterpolation(v, tab, -shift, 0);
+  return FixedPointInterpolation(v, tab, GAMMA_TO_LINEAR_TAB_SIZE + 2, -shift,
+                                 0);
 }
 
-static uint16_t FromLinear(uint32_t value, int bit_depth, const uint32_t* tab) {
+static uint16_t FromLinear(
+    uint32_t value, int bit_depth,
+    const uint32_t* WEBP_COUNTED_BY(LINEAR_TO_GAMMA_TAB_SIZE + 2) tab) {
   const uint32_t max = (1 << bit_depth) - 1;
   uint32_t v;
   assert(value <= (1 << GAMMA_TO_LINEAR_BITS));
-  v = FixedPointInterpolation(value, tab,
+  v = FixedPointInterpolation(value, tab, LINEAR_TO_GAMMA_TAB_SIZE + 2,
                               (GAMMA_TO_LINEAR_BITS - LINEAR_TO_GAMMA_TAB_BITS),
                               bit_depth - GAMMA_TO_LINEAR_BITS);
   return (v > max) ? (uint16_t)max : (uint16_t)v;

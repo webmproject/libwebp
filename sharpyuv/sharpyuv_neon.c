@@ -21,6 +21,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 static uint64_t SharpYuvUpdateY_NEON(const uint16_t* WEBP_RESTRICT ref,
                                      const uint16_t* WEBP_RESTRICT src,
                                      uint16_t* WEBP_RESTRICT dst, int len,

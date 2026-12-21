@@ -23,6 +23,8 @@
 #include "src/dsp/cpu.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 #define LOAD_256(P) _mm256_loadu_si256((const __m256i*)(P))
 #define STORE_256(P, V) _mm256_storeu_si256((__m256i*)(P), (V))
 #define LOAD_128(P) _mm_loadu_si128((const __m128i*)(P))

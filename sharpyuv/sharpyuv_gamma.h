@@ -15,6 +15,8 @@
 #include "./sharpyuv.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,11 +37,20 @@ uint16_t SharpYuvLinearToGamma(uint32_t value, int bit_depth,
 // Must stay in sync with ToLinear()/FromLinear(): table entries are 16.16
 // fixed-point values.
 #define SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS 10
+#define SHARPYUV_LINEAR_TO_GAMMA_TAB_BITS 9
 #define SHARPYUV_GAMMA_TO_LINEAR_BITS 16
-extern uint32_t kSharpYuvGammaToLinearTabS[];     // BT.709 gamma -> linear
-extern uint32_t kSharpYuvLinearToGammaTabS[];     // BT.709 linear -> gamma
-extern uint32_t kSharpYuvGammaToLinearTabSrgb[];  // sRGB gamma -> linear
-extern uint32_t kSharpYuvLinearToGammaTabSrgb[];  // sRGB linear -> gamma
+// BT.709 gamma -> linear
+extern uint32_t
+    kSharpYuvGammaToLinearTabS[(1 << SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS) + 2];
+// BT.709 linear -> gamma
+extern uint32_t
+    kSharpYuvLinearToGammaTabS[(1 << SHARPYUV_LINEAR_TO_GAMMA_TAB_BITS) + 2];
+// sRGB gamma -> linear
+extern uint32_t
+    kSharpYuvGammaToLinearTabSrgb[(1 << SHARPYUV_GAMMA_TO_LINEAR_TAB_BITS) + 2];
+// sRGB linear -> gamma
+extern uint32_t
+    kSharpYuvLinearToGammaTabSrgb[(1 << SHARPYUV_LINEAR_TO_GAMMA_TAB_BITS) + 2];
 
 #ifdef __cplusplus
 }  // extern "C"

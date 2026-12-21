@@ -15,6 +15,8 @@
 #include "./sharpyuv_cpu.h"
 #include "webp/types.h"
 
+WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
+
 #ifndef WEBP_RESTRICT
 #if defined(__GNUC__)
 #define WEBP_RESTRICT __restrict__
