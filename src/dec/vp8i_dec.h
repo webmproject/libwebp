@@ -248,6 +248,9 @@ struct VP8Decoder {
   uint8_t* cache_v;
   int cache_y_stride;
   int cache_uv_stride;
+  // whole cache area: cache_y/u/v rows and the extra rows above them
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(cache_size) cache;
+  size_t cache_size;
 
   // main memory chunk for the above data. Persistent.
   void* mem;
