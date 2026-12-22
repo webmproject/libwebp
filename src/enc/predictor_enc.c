@@ -57,20 +57,51 @@ static int64_t PredictionCostBias(const uint32_t counts[256], uint64_t weight_0,
   return -DivRound((int64_t)bits, 10);
 }
 
-static int64_t PredictionCostSpatialHistogram(
-    const uint32_t accumulated[HISTO_SIZE], const uint32_t tile[HISTO_SIZE],
-    int mode, int left_mode, int above_mode, uint32_t diff_mask) {
+typedef struct {
+  uint32_t counts[256];
+  // Cached VP8LFastSLog2(counts[i]) fixed-point entropy terms.
+  uint64_t entropies[256];
+} AccHisto;
+
+static uint64_t CombinedEntropyDelta(const uint32_t X[256],
+                                     const AccHisto* const Y) {
+  int i, j;
+  uint64_t delta = 0;
+  for (i = 0; i < 256; i += 8) {
+    if (!(X[i] | X[i + 1] | X[i + 2] | X[i + 3] | X[i + 4] | X[i + 5] |
+          X[i + 6] | X[i + 7]))
+      continue;
+    for (j = i; j < i + 8; ++j) {
+      const uint32_t x = X[j];
+      if (x) {
+        delta += VP8LFastSLog2(x) +
+                 (VP8LFastSLog2(x + Y->counts[j]) - Y->entropies[j]);
+      }
+    }
+  }
+  return delta;
+}
+
+static void UpdateAccHisto(const uint32_t X[256], AccHisto* const Y) {
+  int i;
+  for (i = 0; i < 256; ++i) {
+    if (X[i] != 0) Y->entropies[i] = VP8LFastSLog2(Y->counts[i] += X[i]);
+  }
+}
+
+static int64_t PredictionCostSpatialHistogram(const AccHisto* const accumulated,
+                                              const uint32_t tile[HISTO_SIZE],
+                                              int mode, int left_mode,
+                                              int above_mode,
+                                              uint32_t diff_mask) {
   int i;
   int64_t retval = 0;
   for (i = 0; i < 4; ++i) {
     if ((diff_mask >> i) & 1) {
       const uint64_t kExpValue = 94;
       retval += PredictionCostBias(&tile[i * 256], 1, kExpValue);
-      // Compute the new cost if 'tile' is added to 'accumulate' but also add
-      // the cost of the current histogram to guide the spatial predictor
-      // selection. Basically, favor low entropy, locally and globally.
-      retval += (int64_t)VP8LCombinedShannonEntropy(&tile[i * 256],
-                                                    &accumulated[i * 256]);
+      // Drop the mode-invariant S(sumX) + S(sumXY) - sum_k S(Y[k]) constant.
+      retval -= (int64_t)CombinedEntropyDelta(&tile[i * 256], &accumulated[i]);
     }
   }
   // Favor keeping the areas locally similar.
@@ -389,9 +420,9 @@ static WEBP_INLINE const uint32_t* GetHistoArgbConst(
 }
 
 // Accessors to accumulated residual histogram.
-static WEBP_INLINE uint32_t* GetAccumulatedHisto(uint32_t* all_accumulated,
+static WEBP_INLINE AccHisto* GetAccumulatedHisto(AccHisto* all_accumulated,
                                                  int subsampling_index) {
-  return &all_accumulated[subsampling_index * HISTO_SIZE];
+  return &all_accumulated[subsampling_index * 4];
 }
 
 // Find and store the best predictor for a tile at subsampling
@@ -399,11 +430,11 @@ static WEBP_INLINE uint32_t* GetAccumulatedHisto(uint32_t* all_accumulated,
 static void GetBestPredictorForTile(const uint32_t* const all_argb,
                                     int subsampling_index, int tile_x,
                                     int tile_y, int tiles_per_row,
-                                    uint32_t* all_accumulated_argb,
+                                    AccHisto* all_accumulated_argb,
                                     uint32_t** const all_modes,
                                     uint32_t* const all_pred_histos,
                                     int min_mode, uint32_t diff_mask) {
-  uint32_t* const accumulated_argb =
+  AccHisto* const accumulated_argb =
       GetAccumulatedHisto(all_accumulated_argb, subsampling_index);
   uint32_t* const modes = all_modes[subsampling_index];
   uint32_t* const pred_histos =
@@ -435,8 +466,7 @@ static void GetBestPredictorForTile(const uint32_t* const all_argb,
   // Update the accumulated histogram.
   for (plane = 0; plane < 4; ++plane) {
     if ((diff_mask >> plane) & 1) {
-      VP8LAddVectorEq(&best_histo[plane * 256], &accumulated_argb[plane * 256],
-                      256);
+      UpdateAccHisto(&best_histo[plane * 256], &accumulated_argb[plane]);
     }
   }
   modes[tile_y * tiles_per_row + tile_x] = ARGB_BLACK | (best_mode << 8);
@@ -693,13 +723,12 @@ static void GetBestPredictorsAndSubSampling(
   // Compute the needed memory size for residual histograms, accumulated
   // residual histograms and predictor histograms.
   const int num_argb = (max_subsampling_index + 1) * kNumPredModes * HISTO_SIZE;
-  const int num_accumulated_rgb = (max_subsampling_index + 1) * HISTO_SIZE;
+  const int num_accumulated = (max_subsampling_index + 1) * 4;
   const int num_predictors = (max_subsampling_index + 1) * kNumPredModes;
-  uint32_t* const raw_data = (uint32_t*)WebPSafeCalloc(
-      num_argb + num_accumulated_rgb + num_predictors, sizeof(uint32_t));
-  uint32_t* const all_argb = raw_data;
-  uint32_t* const all_accumulated_argb = all_argb + num_argb;
-  uint32_t* const all_pred_histos = all_accumulated_argb + num_accumulated_rgb;
+  AccHisto* const raw_data = (AccHisto*)WebPSafeCalloc(
+      1, (size_t)num_accumulated * sizeof(AccHisto) +
+             (size_t)(num_argb + num_predictors) * sizeof(uint32_t));
+  uint32_t *all_argb, *all_pred_histos;
   const int max_tile_size = 1 << max_subsampling_index;  // in tile size
   int percent_start = *percent;
   // When using the residuals of a tile for its super-tiles, you can either:
@@ -724,6 +753,8 @@ static void GetBestPredictorsAndSubSampling(
     WebPEncodingSetError(pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
     return;
   }
+  all_argb = (uint32_t*)(raw_data + num_accumulated);
+  all_pred_histos = all_argb + num_argb;
 
   while (tile_y < tiles_per_col) {
     uint32_t s;
@@ -741,9 +772,8 @@ static void GetBestPredictorsAndSubSampling(
       const uint32_t super_tiles_per_row =
           VP8LSubSampleSize(width, min_bits + subsampling_index);
       GetBestPredictorForTile(all_argb, subsampling_index, super_tile_x,
-                              super_tile_y, super_tiles_per_row,
-                              all_accumulated_argb, all_modes, all_pred_histos,
-                              min_mode, diff_mask);
+                              super_tile_y, super_tiles_per_row, raw_data,
+                              all_modes, all_pred_histos, min_mode, diff_mask);
       if (subsampling_index == max_subsampling_index) break;
 
       // Update the following super-tile histogram if it has not been updated
@@ -838,13 +868,13 @@ static void GetBestPredictorsAndSubSampling(
   for (subsampling_index = 0; subsampling_index <= max_subsampling_index;
        ++subsampling_index) {
     int plane;
-    const uint32_t* const accumulated =
-        GetAccumulatedHisto(all_accumulated_argb, subsampling_index);
+    const AccHisto* const accumulated =
+        GetAccumulatedHisto(raw_data, subsampling_index);
     int64_t cost = VP8LShannonEntropy(
         &all_pred_histos[subsampling_index * kNumPredModes], kNumPredModes);
     for (plane = 0; plane < 4; ++plane) {
       if ((diff_mask >> plane) & 1) {
-        cost += VP8LShannonEntropy(&accumulated[plane * 256], 256);
+        cost += VP8LShannonEntropy(accumulated[plane].counts, 256);
       }
     }
     if (cost < best_cost) {
@@ -949,19 +979,19 @@ MultipliersToColorCode(const VP8LMultipliers* const m) {
          ((uint32_t)(m->green_to_blue) << 8) | m->green_to_red;
 }
 
-static int64_t PredictionCostCrossColor(const uint32_t accumulated[256],
+static int64_t PredictionCostCrossColor(const AccHisto* const accumulated,
                                         const uint32_t counts[256]) {
   // Favor low entropy, locally and globally.
   // Favor small absolute values for PredictionCostSpatial
   static const uint64_t kExpValue = 240;
-  return (int64_t)VP8LCombinedShannonEntropy(counts, accumulated) +
-         PredictionCostBias(counts, 3, kExpValue);
+  return PredictionCostBias(counts, 3, kExpValue) -
+         (int64_t)CombinedEntropyDelta(counts, accumulated);
 }
 
 static int64_t GetPredictionCostCrossColorRed(
     const uint32_t* argb, int stride, int tile_width, int tile_height,
     VP8LMultipliers prev_x, VP8LMultipliers prev_y, int green_to_red,
-    const uint32_t accumulated_red_histo[256]) {
+    const AccHisto* const accumulated_red_histo) {
   uint32_t histo[256] = {0};
   int64_t cur_diff;
 
@@ -986,7 +1016,7 @@ static int64_t GetPredictionCostCrossColorRed(
 static void GetBestGreenToRed(const uint32_t* argb, int stride, int tile_width,
                               int tile_height, VP8LMultipliers prev_x,
                               VP8LMultipliers prev_y, int quality,
-                              const uint32_t accumulated_red_histo[256],
+                              const AccHisto* const accumulated_red_histo,
                               VP8LMultipliers* const best_tx) {
   const int kMaxIters = 4 + ((7 * quality) >> 8);  // in range [4..6]
   int green_to_red_best = 0;
@@ -1017,7 +1047,7 @@ static void GetBestGreenToRed(const uint32_t* argb, int stride, int tile_width,
 static int64_t GetPredictionCostCrossColorBlue(
     const uint32_t* argb, int stride, int tile_width, int tile_height,
     VP8LMultipliers prev_x, VP8LMultipliers prev_y, int green_to_blue,
-    int red_to_blue, const uint32_t accumulated_blue_histo[256]) {
+    int red_to_blue, const AccHisto* const accumulated_blue_histo) {
   uint32_t histo[256] = {0};
   int64_t cur_diff;
 
@@ -1056,7 +1086,7 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
                                   int tile_width, int tile_height,
                                   VP8LMultipliers prev_x,
                                   VP8LMultipliers prev_y, int quality,
-                                  const uint32_t accumulated_blue_histo[256],
+                                  const AccHisto* const accumulated_blue_histo,
                                   VP8LMultipliers* const best_tx) {
   const int8_t offset[kGreenRedToBlueNumAxis][2] = {
       {0, -1}, {0, 1}, {-1, 0}, {1, 0}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
@@ -1110,8 +1140,8 @@ static void GetBestGreenRedToBlue(const uint32_t* argb, int stride,
 static VP8LMultipliers GetBestColorTransformForTile(
     int tile_x, int tile_y, int bits, VP8LMultipliers prev_x,
     VP8LMultipliers prev_y, int quality, int xsize, int ysize,
-    const uint32_t accumulated_red_histo[256],
-    const uint32_t accumulated_blue_histo[256], const uint32_t* const argb) {
+    const AccHisto* const accumulated_red_histo,
+    const AccHisto* const accumulated_blue_histo, const uint32_t* const argb) {
   const int max_tile_size = 1 << bits;
   const int tile_y_offset = tile_y * max_tile_size;
   const int tile_x_offset = tile_x * max_tile_size;
@@ -1152,8 +1182,8 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
   const int tile_xsize = VP8LSubSampleSize(width, bits);
   const int tile_ysize = VP8LSubSampleSize(height, bits);
   int percent_start = *percent;
-  uint32_t accumulated_red_histo[256] = {0};
-  uint32_t accumulated_blue_histo[256] = {0};
+  AccHisto accumulated_red_histo = {{0}, {0}};
+  AccHisto accumulated_blue_histo = {{0}, {0}};
   int tile_x, tile_y;
   VP8LMultipliers prev_x, prev_y;
   MultipliersClear(&prev_y);
@@ -1161,6 +1191,7 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
   for (tile_y = 0; tile_y < tile_ysize; ++tile_y) {
     for (tile_x = 0; tile_x < tile_xsize; ++tile_x) {
       int y;
+      uint32_t tile_red[256] = {0}, tile_blue[256] = {0};
       const int tile_x_offset = tile_x * max_tile_size;
       const int tile_y_offset = tile_y * max_tile_size;
       const int all_x_max = GetMin(tile_x_offset + max_tile_size, width);
@@ -1171,7 +1202,7 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
       }
       prev_x = GetBestColorTransformForTile(
           tile_x, tile_y, bits, prev_x, prev_y, quality, width, height,
-          accumulated_red_histo, accumulated_blue_histo, argb);
+          &accumulated_red_histo, &accumulated_blue_histo, argb);
       image[offset] = MultipliersToColorCode(&prev_x);
       CopyTileWithColorTransform(width, height, tile_x_offset, tile_y_offset,
                                  max_tile_size, prev_x, argb);
@@ -1189,10 +1220,12 @@ int VP8LColorSpaceTransform(int width, int height, int bits, int quality,
               argb[ix - 1] == argb[ix - width - 1] && pix == argb[ix - width]) {
             continue;  // repeated pixels are handled by backward references
           }
-          ++accumulated_red_histo[(pix >> 16) & 0xff];
-          ++accumulated_blue_histo[(pix >> 0) & 0xff];
+          ++tile_red[(pix >> 16) & 0xff];
+          ++tile_blue[(pix >> 0) & 0xff];
         }
       }
+      UpdateAccHisto(tile_red, &accumulated_red_histo);
+      UpdateAccHisto(tile_blue, &accumulated_blue_histo);
     }
     if (!WebPReportProgress(pic,
                             percent_start + percent_range * tile_y / tile_ysize,
