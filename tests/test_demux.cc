@@ -13,7 +13,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <string>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "gtest/gtest.h"
@@ -398,4 +401,288 @@ TEST(DemuxAPITest, ChunkIteratorAfterFailedGetChunk) {
   EXPECT_EQ(WebPDemuxPrevChunk(&chunk_iter), 0);
   WebPDemuxReleaseChunkIterator(&chunk_iter);
   WebPDemuxDelete(demux);
+}
+
+namespace {
+
+void AppendLE24(uint32_t value, std::vector<uint8_t>* out) {
+  out->push_back(static_cast<uint8_t>(value & 0xff));
+  out->push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+  out->push_back(static_cast<uint8_t>((value >> 16) & 0xff));
+}
+
+void AppendLE32(uint32_t value, std::vector<uint8_t>* out) {
+  out->push_back(static_cast<uint8_t>(value & 0xff));
+  out->push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+  out->push_back(static_cast<uint8_t>((value >> 16) & 0xff));
+  out->push_back(static_cast<uint8_t>((value >> 24) & 0xff));
+}
+
+void AppendChunkHeader(const char fourcc[4], uint32_t payload_size,
+                       std::vector<uint8_t>* out) {
+  out->insert(out->end(), fourcc, fourcc + 4);
+  AppendLE32(payload_size, out);
+}
+
+void AppendChunk(const char fourcc[4], const std::vector<uint8_t>& payload,
+                 std::vector<uint8_t>* out) {
+  AppendChunkHeader(fourcc, static_cast<uint32_t>(payload.size()), out);
+  out->insert(out->end(), payload.begin(), payload.end());
+  if (payload.size() & 1) out->push_back(0);
+}
+
+void AppendChunkStr(const char fourcc[4], const std::string& payload,
+                    std::vector<uint8_t>* out) {
+  AppendChunk(fourcc, std::vector<uint8_t>(payload.begin(), payload.end()),
+              out);
+}
+
+// Builds a valid 1x1 ANMF payload consisting of the 16-byte ANMF header, a
+// minimal 1x1 VP8L image sub-chunk, and optional trailing bytes inside ANMF.
+std::vector<uint8_t> MakeAnmfPayload(const std::vector<uint8_t>& trailing) {
+  std::vector<uint8_t> payload;
+  AppendLE24(0, &payload);   // x_offset = 0
+  AppendLE24(0, &payload);   // y_offset = 0
+  AppendLE24(0, &payload);   // width = 1
+  AppendLE24(0, &payload);   // height = 1
+  AppendLE24(10, &payload);  // duration = 10ms
+  payload.push_back(0);      // blend + dispose flags
+  // Minimal 1x1 lossless bitstream header (5 bytes, padded to 6).
+  const std::vector<uint8_t> vp8l = {0x2f, 0x00, 0x00, 0x00, 0x00};
+  AppendChunk("VP8L", vp8l, &payload);
+  payload.insert(payload.end(), trailing.begin(), trailing.end());
+  return payload;
+}
+
+std::vector<uint8_t> BuildAnimatedWebP(
+    uint8_t vp8x_flags, const std::vector<uint8_t>& frame1_trailing,
+    const std::vector<uint8_t>& top_level_trailing) {
+  std::vector<uint8_t> body = {'W', 'E', 'B', 'P'};
+  const std::vector<uint8_t> vp8x = {vp8x_flags, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  AppendChunk("VP8X", vp8x, &body);
+  const std::vector<uint8_t> anim(ANIM_CHUNK_SIZE, 0);
+  AppendChunk("ANIM", anim, &body);
+  AppendChunk("ANMF", MakeAnmfPayload(frame1_trailing), &body);
+  AppendChunk("ANMF", MakeAnmfPayload({}), &body);
+  body.insert(body.end(), top_level_trailing.begin(), top_level_trailing.end());
+
+  std::vector<uint8_t> riff;
+  AppendChunk("RIFF", body, &riff);
+  return riff;
+}
+
+}  // namespace
+
+TEST(DemuxAPITest, AnmfTrailingUnknownChunksIgnoredAtTopLevel) {
+  std::vector<uint8_t> frame1_trailing;
+  AppendChunkStr("UNKN", "abc", &frame1_trailing);  // odd size
+  AppendChunkStr("ZERO", "", &frame1_trailing);     // empty payload
+  AppendChunkStr("FOO2", "1234", &frame1_trailing);
+
+  std::vector<uint8_t> top_level;
+  AppendChunkStr("EXIF", "real_exif", &top_level);
+  AppendChunkStr("TOP1", "top_unknown", &top_level);
+
+  const std::vector<uint8_t> webp =
+      BuildAnimatedWebP(ANIMATION_FLAG | EXIF_FLAG, frame1_trailing, top_level);
+  const WebPData data = {webp.data(), webp.size()};
+
+  WebPDemuxer* const dmux = WebPDemux(&data);
+  ASSERT_NE(dmux, nullptr);
+  EXPECT_EQ(WebPDemuxGetI(dmux, WEBP_FF_FRAME_COUNT), 2u);
+
+  // Frame-local unknown chunks inside ANMF must not appear at top level.
+  WebPChunkIterator iter;
+  EXPECT_EQ(WebPDemuxGetChunk(dmux, "UNKN", 1, &iter), 0);
+  EXPECT_EQ(WebPDemuxGetChunk(dmux, "ZERO", 1, &iter), 0);
+  EXPECT_EQ(WebPDemuxGetChunk(dmux, "FOO2", 1, &iter), 0);
+
+  // Real top-level metadata and unknown chunks remain accessible.
+  ASSERT_EQ(WebPDemuxGetChunk(dmux, "EXIF", 1, &iter), 1);
+  EXPECT_EQ(iter.num_chunks, 1);
+  EXPECT_EQ(iter.chunk.size, 9u);
+  EXPECT_EQ(memcmp(iter.chunk.bytes, "real_exif", 9), 0);
+  WebPDemuxReleaseChunkIterator(&iter);
+
+  ASSERT_EQ(WebPDemuxGetChunk(dmux, "TOP1", 1, &iter), 1);
+  EXPECT_EQ(iter.num_chunks, 1);
+  EXPECT_EQ(iter.chunk.size, 11u);
+  EXPECT_EQ(memcmp(iter.chunk.bytes, "top_unknown", 11), 0);
+  WebPDemuxReleaseChunkIterator(&iter);
+
+  WebPDemuxDelete(dmux);
+
+  // Partial demuxing should succeed across all prefix sizes >= RIFF+chunk hdr.
+  const size_t min_size = RIFF_HEADER_SIZE + CHUNK_HEADER_SIZE;
+  for (size_t prefix = min_size; prefix <= webp.size(); ++prefix) {
+    const WebPData partial_data = {webp.data(), prefix};
+    WebPDemuxState state = WEBP_DEMUX_PARSE_ERROR;
+    WebPDemuxer* const partial = WebPDemuxPartial(&partial_data, &state);
+    ASSERT_NE(partial, nullptr) << "prefix=" << prefix;
+    EXPECT_NE(state, WEBP_DEMUX_PARSE_ERROR) << "prefix=" << prefix;
+    WebPDemuxDelete(partial);
+  }
+}
+
+TEST(DemuxAPITest, AnmfTrailingKnownChunksRejected) {
+  // Known chunks (EXIF, XMP , ICCP, nested ANMF, ANIM, VP8X, VP8L, VP8 , ALPH)
+  // are forbidden inside ANMF after the image sub-chunk.
+  const struct {
+    const char* fourcc;
+    uint8_t extra_vp8x_flag;
+    std::string payload;
+  } kForbiddenSubchunks[] = {
+      {"EXIF", EXIF_FLAG, "hidden_exif"},
+      {"EXIF", 0, "hidden_exif"},
+      {"XMP ", XMP_FLAG, "hidden_xmp"},
+      {"ICCP", ICCP_FLAG, "hidden_iccp"},
+      {"ANIM", 0, std::string(ANIM_CHUNK_SIZE, '\0')},
+      {"VP8X", 0, std::string(VP8X_CHUNK_SIZE, '\0')},
+      {"VP8L", 0, std::string("\x2f\x00\x00\x00\x00", 5)},
+      {"VP8 ", 0, std::string("\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00", 10)},
+      {"ALPH", ALPHA_FLAG, std::string("\x00\x00", 2)},
+  };
+
+  for (const auto& tc : kForbiddenSubchunks) {
+    SCOPED_TRACE(tc.fourcc);
+    std::vector<uint8_t> frame1_trailing;
+    AppendChunkStr(tc.fourcc, tc.payload, &frame1_trailing);
+
+    std::vector<uint8_t> top_level;
+    if (tc.extra_vp8x_flag == EXIF_FLAG) {
+      AppendChunkStr("EXIF", "real_exif", &top_level);
+    }
+
+    const std::vector<uint8_t> webp = BuildAnimatedWebP(
+        ANIMATION_FLAG | tc.extra_vp8x_flag, frame1_trailing, top_level);
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+
+    WebPDemuxState state = WEBP_DEMUX_DONE;
+    EXPECT_EQ(WebPDemuxPartial(&data, &state), nullptr);
+    EXPECT_EQ(state, WEBP_DEMUX_PARSE_ERROR);
+  }
+
+  // Duplicate ALPH after ALPH + VP8 inside ANMF must also be rejected.
+  {
+    std::vector<uint8_t> anmf;
+    AppendLE24(0, &anmf);
+    AppendLE24(0, &anmf);
+    AppendLE24(0, &anmf);
+    AppendLE24(0, &anmf);
+    AppendLE24(10, &anmf);
+    anmf.push_back(0);
+    AppendChunkStr("ALPH", std::string("\x00\x00", 2), &anmf);
+    AppendChunkStr("VP8 ",
+                   std::string("\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00", 10),
+                   &anmf);
+    AppendChunkStr("ALPH", std::string("\x00\x00", 2), &anmf);
+
+    std::vector<uint8_t> body = {'W', 'E', 'B', 'P'};
+    const std::vector<uint8_t> vp8x = {
+        ANIMATION_FLAG | ALPHA_FLAG, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    AppendChunk("VP8X", vp8x, &body);
+    AppendChunk("ANIM", std::vector<uint8_t>(ANIM_CHUNK_SIZE, 0), &body);
+    AppendChunk("ANMF", anmf, &body);
+    std::vector<uint8_t> riff;
+    AppendChunk("RIFF", body, &riff);
+    const WebPData data = {riff.data(), riff.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+  }
+
+  // Known chunk hidden after a valid unknown chunk inside ANMF is also
+  // rejected.
+  {
+    std::vector<uint8_t> frame1_trailing;
+    AppendChunkStr("UNKN", "ok", &frame1_trailing);
+    AppendChunkStr("EXIF", "hidden", &frame1_trailing);
+    const std::vector<uint8_t> webp =
+        BuildAnimatedWebP(ANIMATION_FLAG | EXIF_FLAG, frame1_trailing, {});
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+  }
+
+  // Nested ANMF inside ANMF must be rejected rather than counted as a frame.
+  {
+    std::vector<uint8_t> frame1_trailing;
+    AppendChunk("ANMF", MakeAnmfPayload({}), &frame1_trailing);
+    const std::vector<uint8_t> webp =
+        BuildAnimatedWebP(ANIMATION_FLAG, frame1_trailing, {});
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+
+    WebPDemuxState state = WEBP_DEMUX_DONE;
+    EXPECT_EQ(WebPDemuxPartial(&data, &state), nullptr);
+    EXPECT_EQ(state, WEBP_DEMUX_PARSE_ERROR);
+  }
+}
+
+TEST(DemuxAPITest, AnmfTrailingOversizedOrTruncatedChunkRejected) {
+  // Trailing chunk header whose declared size extends past the ANMF end (into
+  // the following real ANMF frame) must be rejected.
+  for (const char* fourcc : {"EXIF", "UNKN"}) {
+    SCOPED_TRACE(fourcc);
+    std::vector<uint8_t> frame1_trailing;
+    // Frame 2 is 38 bytes (8 header + 16 ANMF hdr + 14 VP8L); declare a size
+    // that would swallow frame 2 while staying inside the RIFF size.
+    AppendChunkHeader(fourcc, 38, &frame1_trailing);
+
+    const std::vector<uint8_t> webp =
+        BuildAnimatedWebP(ANIMATION_FLAG | EXIF_FLAG, frame1_trailing, {});
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+  }
+
+  // Oversized unknown chunk following a valid unknown chunk inside ANMF.
+  {
+    std::vector<uint8_t> frame1_trailing;
+    AppendChunkStr("UNKN", "ok", &frame1_trailing);
+    AppendChunkHeader("UNK2", 38, &frame1_trailing);
+    const std::vector<uint8_t> webp =
+        BuildAnimatedWebP(ANIMATION_FLAG, frame1_trailing, {});
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+  }
+
+  // Truncated trailing bytes (< CHUNK_HEADER_SIZE) inside ANMF must be
+  // rejected in both full and partial demux modes.
+  for (const bool after_unknown : {false, true}) {
+    std::vector<uint8_t> frame1_trailing;
+    if (after_unknown) AppendChunkStr("UNKN", "ok", &frame1_trailing);
+    frame1_trailing.insert(frame1_trailing.end(), {'J', 'U', 'N', 'K'});
+    const std::vector<uint8_t> webp =
+        BuildAnimatedWebP(ANIMATION_FLAG, frame1_trailing, {});
+    const WebPData data = {webp.data(), webp.size()};
+    EXPECT_EQ(WebPDemux(&data), nullptr);
+
+    // Truncate inside frame 2 so partial == 1 while frame 1 is complete.
+    const WebPData partial_data = {webp.data(), webp.size() - 10};
+    WebPDemuxState state = WEBP_DEMUX_DONE;
+    EXPECT_EQ(WebPDemuxPartial(&partial_data, &state), nullptr);
+    EXPECT_EQ(state, WEBP_DEMUX_PARSE_ERROR);
+  }
+
+  // Zero-payload ANMF (chunk_size == ANMF_CHUNK_SIZE) must fail with
+  // PARSE_ERROR even when followed by fewer than CHUNK_HEADER_SIZE bytes in a
+  // partial buffer.
+  {
+    std::vector<uint8_t> body = {'W', 'E', 'B', 'P'};
+    const std::vector<uint8_t> vp8x = {
+        ANIMATION_FLAG, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    AppendChunk("VP8X", vp8x, &body);
+    AppendChunk("ANIM", std::vector<uint8_t>(ANIM_CHUNK_SIZE, 0), &body);
+    AppendChunk("ANMF", std::vector<uint8_t>(ANMF_CHUNK_SIZE, 0), &body);
+    // Add a dummy trailing chunk so RIFF size exceeds the partial prefix.
+    AppendChunkStr("UNKN", "0123456789", &body);
+    std::vector<uint8_t> riff;
+    AppendChunk("RIFF", body, &riff);
+
+    // Provide through ANMF header plus 4 bytes (< CHUNK_HEADER_SIZE) of the
+    // following chunk.
+    const size_t prefix = riff.size() - 14;
+    const WebPData partial_data = {riff.data(), prefix};
+    WebPDemuxState state = WEBP_DEMUX_DONE;
+    EXPECT_EQ(WebPDemuxPartial(&partial_data, &state), nullptr);
+    EXPECT_EQ(state, WEBP_DEMUX_PARSE_ERROR);
+  }
 }

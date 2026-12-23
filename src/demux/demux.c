@@ -321,6 +321,43 @@ static ParseStatus NewFrame(const MemBuffer* const mem, uint32_t min_size,
   return (*frame == NULL) ? PARSE_ERROR : PARSE_OK;
 }
 
+// Returns true if 'fourcc' is a known WebP container chunk.
+WEBP_NODISCARD static int IsKnownChunk(uint32_t fourcc) {
+  switch (fourcc) {
+    case MKFOURCC('V', 'P', '8', 'X'):
+    case MKFOURCC('I', 'C', 'C', 'P'):
+    case MKFOURCC('A', 'N', 'I', 'M'):
+    case MKFOURCC('A', 'N', 'M', 'F'):
+    case MKFOURCC('A', 'L', 'P', 'H'):
+    case MKFOURCC('V', 'P', '8', ' '):
+    case MKFOURCC('V', 'P', '8', 'L'):
+    case MKFOURCC('E', 'X', 'I', 'F'):
+    case MKFOURCC('X', 'M', 'P', ' '):
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+// Validate and skip any trailing unknown sub-chunks inside an ANMF payload so
+// they are not reinterpreted as top-level chunks. Per the container spec, only
+// unknown chunks may follow the frame's image sub-chunk inside ANMF.
+static ParseStatus SkipAnmfTrailingChunks(MemBuffer* const mem) {
+  while (mem->start < mem->riff_end) {
+    uint32_t fourcc, payload_size, payload_size_padded;
+    if (MemDataSize(mem) < CHUNK_HEADER_SIZE) return PARSE_ERROR;
+    fourcc = ReadLE32(mem);
+    payload_size = ReadLE32(mem);
+    if (payload_size > MAX_CHUNK_PAYLOAD || IsKnownChunk(fourcc)) {
+      return PARSE_ERROR;
+    }
+    payload_size_padded = payload_size + (payload_size & 1);
+    if (SizeIsInvalid(mem, payload_size_padded)) return PARSE_ERROR;
+    Skip(mem, payload_size_padded);
+  }
+  return PARSE_OK;
+}
+
 // Parse a 'ANMF' chunk and any image bearing chunks that immediately follow.
 // 'frame_chunk_size' is the previously validated, padded chunk size.
 static ParseStatus ParseAnimationFrame(WebPDemuxer* const dmux,
@@ -330,7 +367,6 @@ static ParseStatus ParseAnimationFrame(WebPDemuxer* const dmux,
   int bits;
   MemBuffer* const mem = &dmux->mem;
   Frame* frame;
-  size_t start_offset;
   ParseStatus status = NewFrame(mem, ANMF_CHUNK_SIZE, frame_chunk_size, &frame);
   if (status != PARSE_OK) return status;
 
@@ -348,15 +384,32 @@ static ParseStatus ParseAnimationFrame(WebPDemuxer* const dmux,
     return PARSE_ERROR;
   }
 
-  // Store a frame only if the animation flag is set there is some data for
-  // this frame is available.
-  start_offset = mem->start;
+  // Store a frame only if the animation flag is set and there is some data for
+  // this frame available.
   {
     const uint32_t anmf_payload_size = frame_chunk_size - ANMF_CHUNK_SIZE;
-    status = StoreFrame(dmux->num_frames + 1, anmf_payload_size, mem, frame);
-    if (status != PARSE_ERROR &&
-        mem->start - start_offset > anmf_payload_size) {
+    if (anmf_payload_size < CHUNK_HEADER_SIZE) {
       status = PARSE_ERROR;
+    } else if (MemDataSize(mem) < anmf_payload_size) {
+      status = PARSE_NEED_MORE_DATA;
+    } else {
+      MemBuffer anmf_mem;
+      anmf_mem = *mem;
+      anmf_mem.end = mem->start + anmf_payload_size;
+      anmf_mem.riff_end = anmf_mem.end;
+      status =
+          StoreFrame(dmux->num_frames + 1, anmf_payload_size, &anmf_mem, frame);
+      if (status == PARSE_NEED_MORE_DATA) {
+        // The full ANMF payload is already available, so a truncated sub-chunk
+        // inside it is malformed rather than incomplete.
+        status = PARSE_ERROR;
+      } else if (status == PARSE_OK) {
+        status = SkipAnmfTrailingChunks(&anmf_mem);
+      }
+      if (status == PARSE_OK) {
+        assert(anmf_mem.start == anmf_mem.riff_end);
+        Skip(mem, anmf_payload_size);
+      }
     }
   }
   if (status != PARSE_ERROR && is_animation && frame->frame_num > 0) {
@@ -548,7 +601,7 @@ static ParseStatus ParseVP8XChunks(WebPDemuxer* const dmux) {
 
     if (mem->start == mem->riff_end) {
       break;
-    } else if (MemDataSize(mem) < CHUNK_HEADER_SIZE) {
+    } else if (status == PARSE_OK && MemDataSize(mem) < CHUNK_HEADER_SIZE) {
       status = PARSE_NEED_MORE_DATA;
     }
   } while (status == PARSE_OK);
