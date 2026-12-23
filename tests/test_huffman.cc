@@ -174,12 +174,45 @@ class LosslessBitWriter {
       ++num_bits_;
     }
   }
+  // Simple code with a single 1-bit symbol (0 or 1), costing 4 bits.
+  void PutSimple1BitCode(int symbol) {
+    Put(1, 1);       // simple_code
+    Put(0, 1);       // num_symbols - 1
+    Put(0, 1);       // first_symbol_len_code: 1 bit
+    Put(symbol, 1);  // 1-bit symbol
+  }
   // Simple code with a single 8-bit symbol.
   void PutSimpleCode(int symbol) {
     Put(1, 1);  // simple_code
     Put(0, 1);  // num_symbols - 1
     Put(1, 1);  // first_symbol_len_code: 8 bits
     Put(symbol, 8);
+  }
+  // Simple code with two 8-bit symbols.
+  void PutSimple2Code(int symbol0, int symbol1) {
+    Put(1, 1);  // simple_code
+    Put(1, 1);  // num_symbols - 1 = 1 (2 symbols)
+    Put(1, 1);  // first_symbol_len_code: 8 bits
+    Put(symbol0, 8);
+    Put(symbol1, 8);
+  }
+  // Normal code with 8 symbols of length 3 chosen from [0, 16) via bitmask
+  // 'mask' (which must have popcount == 8).
+  void Put3BitNormalCode(uint16_t mask) {
+    Put(0, 1);   // simple_code = 0
+    Put(2, 4);   // num_codes = 6: {17, 18, 0, 1, 2, 3}
+    Put(0, 3);   // code 17
+    Put(0, 3);   // code 18
+    Put(1, 3);   // code 0 -> length 1 (bit 0)
+    Put(0, 3);   // code 1
+    Put(0, 3);   // code 2
+    Put(1, 3);   // code 3 -> length 1 (bit 1)
+    Put(1, 1);   // use_length = 1
+    Put(1, 3);   // length_nbits = 4
+    Put(14, 4);  // max_symbol = 16
+    for (int i = 0; i < 16; ++i) {
+      Put((mask >> i) & 1, 1);
+    }
   }
   // Normal code whose code length code has two 1-bit codes: '0' for the
   // literal length 1 and '1' for code 18 (repeat zero 11 to 138 times). The
@@ -289,6 +322,100 @@ TEST(Huffman, ReadCodesWithMapping) {
   VP8StatusCode status;
   EXPECT_EQ(RunReadHuffmanCodesHelper(bw.Finish(), 1, 3, mapping, &status), 1);
   EXPECT_EQ(status, VP8_STATUS_OK);
+}
+
+static_assert(sizeof(HTreeGroup) <= (sizeof(void*) == 8 ? 64 : 36),
+              "HTreeGroup should remain within 64 bytes (64-bit) / 36 bytes "
+              "(32-bit)");
+
+// In compact mode (>200 groups), shallow trees (1-symbol, 2-symbol, and 3-bit
+// normal codes) use compact root tables sized to their max code length rather
+// than 256-entry root tables.
+TEST(Huffman, ReadManyGroupsCompactRootTables) {
+  constexpr int kNumGroups = 512;
+  LosslessBitWriter bw;
+  for (int g = 0; g < kNumGroups; ++g) {
+    // 2-symbol GREEN (root_bits = 1, 2 entries), 3-bit normal RED/BLUE
+    // (root_bits = 3, 8 entries each), and 1-symbol ALPHA/DIST (root_bits = 1,
+    // 2 entries each). max_bits = 1 + 3 + 3 + 0 = 7 >= HUFFMAN_PACKED_BITS, so
+    // packed_table is not built.
+    bw.PutSimple2Code(0, 1);
+    bw.Put3BitNormalCode(0x00ff);
+    bw.Put3BitNormalCode(0x00ff);
+    bw.PutSimple1BitCode(g & 1);
+    bw.PutSimple1BitCode(0);
+  }
+  const vector<uint8_t> data = bw.Finish();
+
+  VP8LDecoder* const dec = VP8LNew();
+  ASSERT_NE(dec, nullptr);
+  VP8LInitBitReader(&dec->br, data.data(), data.size());
+  HuffmanTables huffman_tables;
+  memset(&huffman_tables, 0, sizeof(huffman_tables));
+  HTreeGroup* htree_groups = nullptr;
+  EXPECT_EQ(ReadHuffmanCodesHelper(/*color_cache_bits=*/0, kNumGroups,
+                                   kNumGroups, /*mapping=*/nullptr, dec,
+                                   &huffman_tables, &htree_groups),
+            1);
+  EXPECT_EQ(dec->status, VP8_STATUS_OK);
+  ASSERT_NE(htree_groups, nullptr);
+  EXPECT_EQ(htree_groups[0].htree_masks[0], 1);
+  EXPECT_EQ(htree_groups[0].htree_masks[1], 7);
+  EXPECT_EQ(htree_groups[0].htree_masks[2], 7);
+  EXPECT_EQ(htree_groups[0].htree_masks[3], 1);
+  EXPECT_EQ(htree_groups[0].htree_masks[4], 1);
+  EXPECT_EQ(htree_groups[0].packed_table, nullptr);
+
+  size_t total_hcodes_used = 0;
+  for (const HuffmanTablesSegment* seg = &huffman_tables.root; seg != nullptr;
+       seg = seg->next) {
+    total_hcodes_used += static_cast<size_t>(seg->curr_table - seg->start);
+  }
+  // Each group uses 2 + 8 + 8 + 2 + 2 = 22 HuffmanCodes (vs 5 * 256 = 1280
+  // without compact root tables).
+  EXPECT_EQ(total_hcodes_used, static_cast<size_t>(kNumGroups) * 22);
+
+  VP8LHtreeGroupsFree(htree_groups);
+  VP8LHuffmanTablesDeallocate(&huffman_tables);
+  VP8LDelete(dec);
+}
+
+// 65,536 all-used groups of 5 single-symbol trees (20 bits per group) shrink
+// from ~336 MB (256 entries per tree) to ~2.6 MB (2 entries per tree).
+TEST(Huffman, ReadMaxGroupsCompactSingleSymbol) {
+  constexpr int kNumGroups = 65536;
+  LosslessBitWriter bw;
+  for (int g = 0; g < kNumGroups; ++g) {
+    bw.PutSimple1BitCode(g & 1);
+    bw.PutSimple1BitCode((g >> 1) & 1);
+    bw.PutSimple1BitCode((g >> 2) & 1);
+    bw.PutSimple1BitCode((g >> 3) & 1);
+    bw.PutSimple1BitCode(0);
+  }
+  const vector<uint8_t> data = bw.Finish();
+
+  VP8LDecoder* const dec = VP8LNew();
+  ASSERT_NE(dec, nullptr);
+  VP8LInitBitReader(&dec->br, data.data(), data.size());
+  HuffmanTables huffman_tables;
+  memset(&huffman_tables, 0, sizeof(huffman_tables));
+  HTreeGroup* htree_groups = nullptr;
+  EXPECT_EQ(ReadHuffmanCodesHelper(/*color_cache_bits=*/0, kNumGroups,
+                                   kNumGroups, /*mapping=*/nullptr, dec,
+                                   &huffman_tables, &htree_groups),
+            1);
+  EXPECT_EQ(dec->status, VP8_STATUS_OK);
+  ASSERT_NE(htree_groups, nullptr);
+  size_t total_hcodes_used = 0;
+  for (const HuffmanTablesSegment* seg = &huffman_tables.root; seg != nullptr;
+       seg = seg->next) {
+    total_hcodes_used += static_cast<size_t>(seg->curr_table - seg->start);
+  }
+  EXPECT_EQ(total_hcodes_used, static_cast<size_t>(kNumGroups) * 10);
+
+  VP8LHtreeGroupsFree(htree_groups);
+  VP8LHuffmanTablesDeallocate(&huffman_tables);
+  VP8LDelete(dec);
 }
 
 }  // namespace

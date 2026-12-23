@@ -88,15 +88,17 @@ WEBP_NODISCARD int VP8LHuffmanTablesEnsureCapacity(
 typedef struct HTreeGroup HTreeGroup;
 struct HTreeGroup {
   HuffmanCode* htrees[HUFFMAN_CODES_PER_META_CODE];
-  int is_trivial_literal;  // True, if huffman trees for Red, Blue & Alpha
-                           // Symbols are trivial (have a single code).
-  uint32_t literal_arb;    // If is_trivial_literal is true, this is the
-                           // ARGB value of the pixel, with Green channel
-                           // being set to zero. Otherwise, if is_trivial_alpha
-                           // is true, holds Alpha shifted left by 24.
-  int is_trivial_code;     // true if is_trivial_literal with only one code
-  int is_trivial_alpha;    // true if huffman tree for Alpha is trivial
-  // table mapping input bits to a packed values, or escape case to literal code
+  uint32_t literal_arb;        // If is_trivial_literal is true, this is the
+                               // ARGB value of the pixel, with Green channel
+                               // being set to zero. Otherwise, if
+                               // is_trivial_alpha is true, holds Alpha shifted
+                               // left by 24.
+  uint8_t is_trivial_literal;  // True, if huffman trees for Red, Blue & Alpha
+                               // Symbols are trivial (have a single code).
+  uint8_t is_trivial_code;     // true if is_trivial_literal with only one code
+  uint8_t is_trivial_alpha;    // true if huffman tree for Alpha is trivial
+  uint8_t htree_masks[HUFFMAN_CODES_PER_META_CODE];  // Root table bitmasks.
+  // table mapping input bits to packed values, or escape case to literal code
   HuffmanCode32* packed_table;
 };
 
