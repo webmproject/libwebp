@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1376,11 +1377,11 @@ struct ExternalFlipConfig {
 };
 
 // Advances an incremental decoder in 'step'-byte increments until
-// WebPAllocateDecBuffer() has succeeded (and flipped config.output) while the
-// decoder remains in VP8_STATUS_SUSPENDED.
-void FeedUntilOutputAllocated(WebPIDecoder* idec,
-                              const std::vector<uint8_t>& webp, size_t step,
-                              bool use_update) {
+// WebPAllocateDecBuffer() has succeeded while the decoder remains in
+// VP8_STATUS_SUSPENDED, returning the number of bytes fed so far.
+size_t FeedUntilOutputAllocated(WebPIDecoder* idec,
+                                const std::vector<uint8_t>& webp, size_t step,
+                                bool use_update) {
   VP8StatusCode status = VP8_STATUS_SUSPENDED;
   size_t pos = 0;
   while (pos < webp.size() && status == VP8_STATUS_SUSPENDED &&
@@ -1391,9 +1392,33 @@ void FeedUntilOutputAllocated(WebPIDecoder* idec,
                         : WebPIAppend(idec, webp.data() + pos, chunk);
     pos += chunk;
   }
-  ASSERT_EQ(status, VP8_STATUS_SUSPENDED);
-  ASSERT_NE(WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr),
+  EXPECT_EQ(status, VP8_STATUS_SUSPENDED);
+  EXPECT_NE(WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr),
             nullptr);
+  return pos;
+}
+
+// Feeds the remaining bytes of 'webp' starting at 'pos' in 'step'-byte
+// increments and returns the final status.
+VP8StatusCode FeedRemaining(WebPIDecoder* idec,
+                            const std::vector<uint8_t>& webp, size_t pos,
+                            size_t step, bool use_update) {
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  while (pos < webp.size() && status == VP8_STATUS_SUSPENDED) {
+    const size_t chunk = std::min(step, webp.size() - pos);
+    status = use_update ? WebPIUpdate(idec, webp.data(), pos + chunk)
+                        : WebPIAppend(idec, webp.data() + pos, chunk);
+    pos += chunk;
+  }
+  return status;
+}
+
+void CopyDecBufferPixelsTo(const WebPDecBuffer& src, ExternalDecBuffer* dst) {
+  if (src.width <= 0 || src.height <= 0) return;
+  WebPDecBuffer dst_view;
+  ASSERT_TRUE(WebPInitDecBuffer(&dst_view));
+  dst->Bind(&dst_view);
+  ASSERT_EQ(WebPCopyDecBufferPixels(&src, &dst_view), VP8_STATUS_OK);
 }
 
 // Feeds all but the final byte of 'truncated_webp' so output allocation and
@@ -1730,4 +1755,732 @@ TEST(IDecTest, LosslessLargeMetaHuffmanHeaderIncremental) {
     WebPFreeDecBuffer(&config.output);
   }
   WebPFreeDecBuffer(&ref_config.output);
+}
+
+// Verifies that replacing an external output buffer mid-stream when
+// options.flip = 1 neither inverts the replacement descriptor nor loses
+// vertical flipping, and that reusing the returned config for a taller image
+// (with flip = 0 or flip = 1, one-shot or incremental) stays valid.
+TEST(AdvancedApi, IncrementalFlipExternalBufferReplacementAndTallerReuse) {
+  constexpr int kWidth = 64;
+  constexpr int kSmallHeight = 48;
+  constexpr int kTallHeight = 96;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> small_webp =
+        EncodeTestWebP(kWidth, kSmallHeight, lossless, /*with_alpha=*/true,
+                       /*alpha_compression=*/1, /*alpha_filtering=*/0,
+                       /*partitions=*/0);
+    const std::vector<uint8_t> tall_webp =
+        EncodeTestWebP(kWidth, kTallHeight, lossless, /*with_alpha=*/true,
+                       /*alpha_compression=*/1, /*alpha_filtering=*/0,
+                       /*partitions=*/0);
+
+    for (WEBP_CSP_MODE mode : {MODE_ARGB, MODE_RGBA, MODE_YUVA, MODE_YUV}) {
+      // Reference one-shot outputs for bit-exact pixel checks.
+      WebPDecoderConfig ref_small_flip;
+      ASSERT_TRUE(WebPInitDecoderConfig(&ref_small_flip));
+      ref_small_flip.output.colorspace = mode;
+      ref_small_flip.options.flip = 1;
+      ASSERT_EQ(
+          WebPDecode(small_webp.data(), small_webp.size(), &ref_small_flip),
+          VP8_STATUS_OK);
+
+      WebPDecoderConfig ref_tall_noflip;
+      ASSERT_TRUE(WebPInitDecoderConfig(&ref_tall_noflip));
+      ref_tall_noflip.output.colorspace = mode;
+      ref_tall_noflip.options.flip = 0;
+      ASSERT_EQ(
+          WebPDecode(tall_webp.data(), tall_webp.size(), &ref_tall_noflip),
+          VP8_STATUS_OK);
+
+      WebPDecoderConfig ref_tall_flip;
+      ASSERT_TRUE(WebPInitDecoderConfig(&ref_tall_flip));
+      ref_tall_flip.output.colorspace = mode;
+      ref_tall_flip.options.flip = 1;
+      ASSERT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &ref_tall_flip),
+                VP8_STATUS_OK);
+
+      for (bool use_update : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "lossless=" << lossless << " mode=" << mode
+                     << " use_update=" << use_update);
+        ExternalDecBuffer buf_a;
+        ASSERT_TRUE(buf_a.Init(kWidth, kTallHeight, mode, /*out=*/nullptr,
+                               /*external_memory_mode=*/1, StridePadding{},
+                               /*fill=*/0x11));
+        ExternalDecBuffer buf_b;
+        ASSERT_TRUE(buf_b.Init(
+            kWidth, kTallHeight, mode, /*out=*/nullptr,
+            /*external_memory_mode=*/1,
+            StridePadding{/*y_or_rgba=*/12, /*u=*/8, /*v=*/8, /*a=*/12},
+            /*fill=*/0x22));
+
+        WebPDecoderConfig config;
+        ASSERT_TRUE(WebPInitDecoderConfig(&config));
+        config.options.flip = 1;
+        buf_a.Bind(&config.output);
+
+        WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+        ASSERT_NE(idec, nullptr);
+        const size_t pos = FeedUntilOutputAllocated(idec, small_webp,
+                                                    /*step=*/24, use_update);
+        ASSERT_LT(pos, small_webp.size());
+        EXPECT_TRUE(buf_a.DescriptorMatches(config.output));
+
+        // Relocate output from A to B mid-stream (preserving already-decoded
+        // rows so we can verify bit-exact flipped output in B).
+        CopyDecBufferPixelsTo(config.output, &buf_b);
+        buf_b.Bind(&config.output);
+
+        ASSERT_EQ(FeedRemaining(idec, small_webp, pos, /*step=*/24, use_update),
+                  VP8_STATUS_OK);
+        EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+        EXPECT_TRUE(CompareDecBuffers(config.output, ref_small_flip.output));
+
+        WebPIDelete(idec);
+        EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+
+        // Reuse the returned config unchanged for taller decodes: flip=0 and
+        // flip=1, both one-shot and incremental.
+        for (int second_flip : {0, 1}) {
+          const WebPDecBuffer& expected =
+              second_flip ? ref_tall_flip.output : ref_tall_noflip.output;
+          config.options.flip = second_flip;
+
+          // One-shot reuse.
+          EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+                    VP8_STATUS_OK);
+          EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+          EXPECT_TRUE(CompareDecBuffers(config.output, expected));
+
+          // Incremental reuse.
+          WebPIDecoder* const idec2 = WebPIDecode(nullptr, 0, &config);
+          ASSERT_NE(idec2, nullptr);
+          EXPECT_EQ(FeedRemaining(idec2, tall_webp, /*pos=*/0, /*step=*/64,
+                                  use_update),
+                    VP8_STATUS_OK);
+          EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+          EXPECT_TRUE(CompareDecBuffers(config.output, expected));
+          WebPIDelete(idec2);
+          EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+        }
+
+        // Tightly-sized replacement (48 rows) must still reject taller reuse.
+        ExternalDecBuffer buf_tight;
+        ASSERT_TRUE(buf_tight.Init(
+            kWidth, kSmallHeight, mode, &config.output,
+            /*external_memory_mode=*/1,
+            StridePadding{/*y_or_rgba=*/12, /*u=*/8, /*v=*/8, /*a=*/12}));
+        config.options.flip = 0;
+        EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+                  VP8_STATUS_INVALID_PARAM);
+        EXPECT_TRUE(buf_tight.DescriptorMatches(config.output));
+        WebPFreeDecBuffer(&config.output);
+      }
+
+      WebPFreeDecBuffer(&ref_small_flip.output);
+      WebPFreeDecBuffer(&ref_tall_noflip.output);
+      WebPFreeDecBuffer(&ref_tall_flip.output);
+    }
+  }
+}
+
+// Verifies that replacing an external buffer (or a single YUVA plane)
+// mid-stream under options.flip = 1 keeps the replacement descriptor intact on
+// early cancel (WebPIDelete while suspended) and bitstream error, allowing safe
+// taller reuse.
+TEST(AdvancedApi, IncrementalFlipExternalBufferReplacementOnCancelAndError) {
+  constexpr int kWidth = 64;
+  constexpr int kSmallHeight = 48;
+  constexpr int kTallHeight = 96;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> small_webp =
+        EncodeOpaqueTestWebP(kWidth, kSmallHeight, lossless);
+    const std::vector<uint8_t> truncated_webp =
+        MakeTruncatedChunkWebP(small_webp, /*cut_bytes=*/32);
+    const std::vector<uint8_t> tall_webp =
+        EncodeOpaqueTestWebP(kWidth, kTallHeight, lossless);
+
+    for (WEBP_CSP_MODE mode : {MODE_RGBA, MODE_YUVA}) {
+      for (bool trigger_error : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "lossless=" << lossless << " mode=" << mode
+                     << " trigger_error=" << trigger_error);
+        ExternalDecBuffer buf_a, buf_b;
+        ASSERT_TRUE(buf_a.Init(kWidth, kTallHeight, mode));
+        ASSERT_TRUE(buf_b.Init(
+            kWidth, kTallHeight, mode, /*out=*/nullptr,
+            /*external_memory_mode=*/1,
+            StridePadding{/*y_or_rgba=*/12, /*u=*/8, /*v=*/8, /*a=*/12}));
+
+        WebPDecoderConfig config;
+        ASSERT_TRUE(WebPInitDecoderConfig(&config));
+        config.options.flip = 1;
+        buf_a.Bind(&config.output);
+
+        WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+        ASSERT_NE(idec, nullptr);
+
+        const std::vector<uint8_t>& first_webp =
+            trigger_error ? truncated_webp : small_webp;
+        const size_t pos = FeedUntilOutputAllocated(idec, first_webp,
+                                                    /*step=*/24,
+                                                    /*use_update=*/false);
+        ASSERT_LT(pos, first_webp.size());
+        buf_b.Bind(&config.output);
+
+        if (trigger_error) {
+          EXPECT_EQ(FeedRemaining(idec, truncated_webp, pos, /*step=*/24,
+                                  /*use_update=*/false),
+                    VP8_STATUS_BITSTREAM_ERROR);
+          EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+        }
+        WebPIDelete(idec);
+        EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+
+        // Reuse for taller decode with both flip = 0 and flip = 1.
+        for (int second_flip : {0, 1}) {
+          config.options.flip = second_flip;
+          EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+                    VP8_STATUS_OK);
+          EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+        }
+        WebPFreeDecBuffer(&config.output);
+      }
+    }
+
+    // Partial YUVA plane replacement: replace only the U plane mid-stream while
+    // leaving Y, V, and A bound to the original buffers.
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "partial YUVA rebind lossless=" << lossless);
+      ExternalDecBuffer buf_a;
+      ASSERT_TRUE(buf_a.Init(kWidth, kTallHeight, MODE_YUVA));
+      const int uv_w = (kWidth + 1) / 2;
+      const int uv_h = (kTallHeight + 1) / 2;
+      const int new_u_stride = uv_w + 8;
+      std::vector<uint8_t> new_u(static_cast<size_t>(new_u_stride) * uv_h, 0);
+
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = 1;
+      buf_a.Bind(&config.output);
+
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+      const size_t pos = FeedUntilOutputAllocated(idec, small_webp, /*step=*/24,
+                                                  /*use_update=*/false);
+      ASSERT_LT(pos, small_webp.size());
+      for (int y = 0; y < (kSmallHeight + 1) / 2; ++y) {
+        std::copy_n(buf_a.u.data() + static_cast<size_t>(y) * buf_a.u_stride,
+                    uv_w, new_u.data() + static_cast<size_t>(y) * new_u_stride);
+      }
+      buf_a.u = std::move(new_u);
+      buf_a.u_stride = new_u_stride;
+      config.output.u.YUVA.u = buf_a.u.data();
+      config.output.u.YUVA.u_stride = buf_a.u_stride;
+      config.output.u.YUVA.u_size = buf_a.u.size();
+
+      EXPECT_EQ(FeedRemaining(idec, small_webp, pos, /*step=*/24,
+                              /*use_update=*/false),
+                VP8_STATUS_OK);
+      WebPIDelete(idec);
+      EXPECT_TRUE(buf_a.DescriptorMatches(config.output));
+
+      // Reuse for taller decode with flip = 0 and flip = 1.
+      for (int second_flip : {0, 1}) {
+        config.options.flip = second_flip;
+        EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+                  VP8_STATUS_OK);
+        EXPECT_TRUE(buf_a.DescriptorMatches(config.output));
+      }
+      WebPFreeDecBuffer(&config.output);
+    }
+  }
+}
+
+// Verifies that replacing an external buffer with invalid/undersized parameters
+// mid-stream under options.flip = 1 is rejected cleanly before writing.
+TEST(AdvancedApi, IncrementalFlipExternalBufferInvalidReplacementRejected) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 48;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> webp =
+        EncodeOpaqueTestWebP(kWidth, kHeight, lossless);
+
+    for (int invalid_kind = 0; invalid_kind < 3; ++invalid_kind) {
+      SCOPED_TRACE(::testing::Message() << "lossless=" << lossless
+                                        << " invalid_kind=" << invalid_kind);
+      ExternalDecBuffer buf_a;
+      ASSERT_TRUE(buf_a.Init(kWidth, kHeight, MODE_RGBA));
+
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = 1;
+      buf_a.Bind(&config.output);
+
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+      const size_t pos = FeedUntilOutputAllocated(idec, webp, /*step=*/24,
+                                                  /*use_update=*/false);
+      ASSERT_LT(pos, webp.size());
+
+      if (invalid_kind == 0) {
+        config.output.u.RGBA.rgba = nullptr;
+      } else if (invalid_kind == 1) {
+        config.output.u.RGBA.size = 16;  // Too small for 64x48 RGBA.
+      } else {
+        config.output.u.RGBA.stride = std::numeric_limits<int>::min();
+      }
+      const WebPRGBABuffer saved = config.output.u.RGBA;
+
+      EXPECT_EQ(
+          FeedRemaining(idec, webp, pos, /*step=*/24, /*use_update=*/false),
+          VP8_STATUS_INVALID_PARAM);
+      // Invalid replacement descriptor must not be mutated.
+      EXPECT_EQ(config.output.u.RGBA.rgba, saved.rgba);
+      EXPECT_EQ(config.output.u.RGBA.stride, saved.stride);
+      EXPECT_EQ(config.output.u.RGBA.size, saved.size);
+      WebPIDelete(idec);
+      EXPECT_EQ(config.output.u.RGBA.rgba, saved.rgba);
+      EXPECT_EQ(config.output.u.RGBA.stride, saved.stride);
+      EXPECT_EQ(config.output.u.RGBA.size, saved.size);
+      WebPFreeDecBuffer(&config.output);
+    }
+  }
+}
+
+// Verifies mid-stream external YUVA buffer replacement combined with scaling
+// and options.flip = 1: no writes leak to the old buffer, the new descriptor
+// stays uninverted, and decoded pixels match one-shot flipped scaling.
+TEST(AdvancedApi, IncrementalFlipExternalYUVABufferReplacementWithScaling) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 128;
+  constexpr int kOutWidth = 64;
+  constexpr int kOutHeight = 64;
+
+  const std::vector<uint8_t> webp =
+      EncodeTestWebP(kWidth, kHeight, /*lossless=*/false, /*with_alpha=*/true,
+                     /*alpha_compression=*/1, /*alpha_filtering=*/0,
+                     /*partitions=*/0);
+
+  WebPDecoderConfig ref_config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+  ref_config.output.colorspace = MODE_YUVA;
+  ref_config.options.use_scaling = 1;
+  ref_config.options.scaled_width = kOutWidth;
+  ref_config.options.scaled_height = kOutHeight;
+  ref_config.options.flip = 1;
+  ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &ref_config), VP8_STATUS_OK);
+
+  ExternalDecBuffer buf_a, buf_b;
+  ASSERT_TRUE(buf_a.Init(kOutWidth, kOutHeight, MODE_YUVA, /*out=*/nullptr,
+                         /*external_memory_mode=*/1, StridePadding{},
+                         /*fill=*/0x11));
+  ASSERT_TRUE(
+      buf_b.Init(kOutWidth, kOutHeight, MODE_YUVA, /*out=*/nullptr,
+                 /*external_memory_mode=*/1,
+                 StridePadding{/*y_or_rgba=*/7, /*u=*/5, /*v=*/9, /*a=*/11},
+                 /*fill=*/0xa1));
+
+  WebPDecoderConfig config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&config));
+  config.options = ref_config.options;
+  buf_a.Bind(&config.output);
+
+  WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+  ASSERT_NE(idec, nullptr);
+
+  bool switched = false;
+  size_t offset = 0;
+  VP8StatusCode status = VP8_STATUS_SUSPENDED;
+  std::vector<uint8_t> ay_at_switch, au_at_switch, av_at_switch, aa_at_switch;
+
+  while (offset < webp.size() && status == VP8_STATUS_SUSPENDED) {
+    const size_t chunk = std::min<size_t>(64, webp.size() - offset);
+    status = WebPIAppend(idec, webp.data() + offset, chunk);
+    offset += chunk;
+    ASSERT_TRUE(status == VP8_STATUS_OK || status == VP8_STATUS_SUSPENDED);
+
+    if (!switched && status == VP8_STATUS_SUSPENDED) {
+      int last_y = -1;
+      uint8_t* const y =
+          WebPIDecGetYUVA(idec, &last_y, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr, nullptr);
+      if (y != nullptr && last_y > 0) {
+        ay_at_switch = buf_a.y;
+        au_at_switch = buf_a.u;
+        av_at_switch = buf_a.v;
+        aa_at_switch = buf_a.a;
+        CopyDecBufferPixelsTo(config.output, &buf_b);
+        buf_b.Bind(&config.output);
+        switched = true;
+      }
+    }
+  }
+
+  ASSERT_TRUE(switched);
+  ASSERT_EQ(status, VP8_STATUS_OK);
+  EXPECT_EQ(buf_a.y, ay_at_switch);
+  EXPECT_EQ(buf_a.u, au_at_switch);
+  EXPECT_EQ(buf_a.v, av_at_switch);
+  EXPECT_EQ(buf_a.a, aa_at_switch);
+  EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+  EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
+
+  WebPIDelete(idec);
+  EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+  WebPFreeDecBuffer(&config.output);
+  WebPFreeDecBuffer(&ref_config.output);
+}
+
+// Verifies repeated external buffer reallocations with options.flip = 1 across
+// incremental calls produce bit-exact flipped output matching WebPDecode().
+TEST(AdvancedApi, IncrementalFlipVolatileExternalBuffer) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 48;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> webp =
+        EncodeTestWebP(kWidth, kHeight, lossless, /*with_alpha=*/true,
+                       /*alpha_compression=*/1, /*alpha_filtering=*/0,
+                       /*partitions=*/0);
+    for (WEBP_CSP_MODE mode : {MODE_RGBA, MODE_YUVA}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "lossless=" << lossless << " mode=" << mode);
+      WebPDecoderConfig ref_config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+      ref_config.output.colorspace = mode;
+      ref_config.options.flip = 1;
+      ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &ref_config),
+                VP8_STATUS_OK);
+
+      ExternalDecBuffer cur;
+      ASSERT_TRUE(cur.Init(kWidth, kHeight, mode));
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = 1;
+      cur.Bind(&config.output);
+
+      WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+
+      size_t pos = 0;
+      int step_idx = 0;
+      VP8StatusCode status = VP8_STATUS_SUSPENDED;
+      while (pos < webp.size() && status == VP8_STATUS_SUSPENDED) {
+        if ((step_idx % 3) == 0) {
+          ExternalDecBuffer next;
+          const int pad = (step_idx % 5) * 4;
+          ASSERT_TRUE(next.Init(
+              kWidth, kHeight, mode, /*out=*/nullptr,
+              /*external_memory_mode=*/1,
+              StridePadding{/*y_or_rgba=*/pad, /*u=*/pad, /*v=*/pad + 4,
+                            /*a=*/pad}));
+          CopyDecBufferPixelsTo(config.output, &next);
+          cur = std::move(next);
+          cur.Bind(&config.output);
+        }
+        const size_t chunk = std::min<size_t>(32, webp.size() - pos);
+        status = WebPIAppend(idec, webp.data() + pos, chunk);
+        pos += chunk;
+        ++step_idx;
+      }
+      ASSERT_EQ(status, VP8_STATUS_OK);
+      EXPECT_TRUE(cur.DescriptorMatches(config.output));
+      EXPECT_TRUE(CompareDecBuffers(config.output, ref_config.output));
+      WebPIDelete(idec);
+      EXPECT_TRUE(cur.DescriptorMatches(config.output));
+      WebPFreeDecBuffer(&config.output);
+      WebPFreeDecBuffer(&ref_config.output);
+    }
+  }
+}
+
+// Verifies multithreaded VP8 (width >= 512, mt_method == 2) and slow-memory
+// (is_external_memory == 2, premultiplied alpha) mid-stream external buffer
+// replacement under options.flip = 1.
+TEST(AdvancedApi, IncrementalFlipExternalBufferReplacementMTAndSlowMemory) {
+  // 1. Multithreaded lossy VP8: valid replacement + taller reuse, and invalid
+  // replacement cleanly tearing down worker threads.
+  {
+    constexpr int kWidth = 512;
+    constexpr int kSmallHeight = 32;
+    constexpr int kTallHeight = 64;
+    const std::vector<uint8_t> small_webp =
+        EncodeOpaqueTestWebP(kWidth, kSmallHeight, /*lossless=*/false);
+    const std::vector<uint8_t> tall_webp =
+        EncodeOpaqueTestWebP(kWidth, kTallHeight, /*lossless=*/false);
+
+    ExternalDecBuffer buf_a, buf_b;
+    ASSERT_TRUE(buf_a.Init(kWidth, kTallHeight, MODE_RGBA));
+    ASSERT_TRUE(buf_b.Init(kWidth, kTallHeight, MODE_RGBA, /*out=*/nullptr,
+                           /*external_memory_mode=*/1,
+                           StridePadding{/*y_or_rgba=*/16}));
+
+    WebPDecoderConfig config;
+    ASSERT_TRUE(WebPInitDecoderConfig(&config));
+    config.options.flip = 1;
+    config.options.use_threads = 1;
+    buf_a.Bind(&config.output);
+
+    WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec, nullptr);
+    const size_t pos = FeedUntilOutputAllocated(idec, small_webp, /*step=*/256,
+                                                /*use_update=*/false);
+    ASSERT_LT(pos, small_webp.size());
+    buf_b.Bind(&config.output);
+    EXPECT_EQ(FeedRemaining(idec, small_webp, pos, /*step=*/256,
+                            /*use_update=*/false),
+              VP8_STATUS_OK);
+    WebPIDelete(idec);
+    EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+
+    config.options.flip = 0;
+    EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+              VP8_STATUS_OK);
+    EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+
+    // Invalid replacement mid-stream under MT must fail cleanly.
+    config.options.flip = 1;
+    buf_a.Bind(&config.output);
+    WebPIDecoder* const idec_bad = WebPIDecode(nullptr, 0, &config);
+    ASSERT_NE(idec_bad, nullptr);
+    const size_t pos_bad = FeedUntilOutputAllocated(
+        idec_bad, small_webp, /*step=*/256, /*use_update=*/false);
+    ASSERT_LT(pos_bad, small_webp.size());
+    config.output.u.RGBA.size = 16;
+    EXPECT_EQ(FeedRemaining(idec_bad, small_webp, pos_bad, /*step=*/256,
+                            /*use_update=*/false),
+              VP8_STATUS_INVALID_PARAM);
+    WebPIDelete(idec_bad);
+    WebPFreeDecBuffer(&config.output);
+  }
+
+  // 2. Slow-memory (is_external_memory == 2) premultiplied RGBA with alpha,
+  // both with and without pre-parsed features (exercising both slow-copy and
+  // direct flipped-view paths).
+  {
+    constexpr int kWidth = 64;
+    constexpr int kSmallHeight = 48;
+    constexpr int kTallHeight = 96;
+    const std::vector<uint8_t> small_webp =
+        EncodeTestWebP(kWidth, kSmallHeight, /*lossless=*/true,
+                       /*with_alpha=*/true, /*alpha_compression=*/1,
+                       /*alpha_filtering=*/0, /*partitions=*/0);
+    const std::vector<uint8_t> tall_webp =
+        EncodeTestWebP(kWidth, kTallHeight, /*lossless=*/true,
+                       /*with_alpha=*/true, /*alpha_compression=*/1,
+                       /*alpha_filtering=*/0, /*partitions=*/0);
+
+    WebPDecoderConfig ref_small;
+    ASSERT_TRUE(WebPInitDecoderConfig(&ref_small));
+    ref_small.output.colorspace = MODE_rgbA;
+    ref_small.options.flip = 1;
+    ASSERT_EQ(WebPDecode(small_webp.data(), small_webp.size(), &ref_small),
+              VP8_STATUS_OK);
+
+    for (bool preparse_features : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "preparse_features=" << preparse_features);
+      ExternalDecBuffer buf_a, buf_b;
+      ASSERT_TRUE(buf_a.Init(kWidth, kTallHeight, MODE_rgbA, /*out=*/nullptr,
+                             /*external_memory_mode=*/2));
+      ASSERT_TRUE(buf_b.Init(kWidth, kTallHeight, MODE_rgbA, /*out=*/nullptr,
+                             /*external_memory_mode=*/2,
+                             StridePadding{/*y_or_rgba=*/12}));
+
+      WebPDecoderConfig config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&config));
+      config.options.flip = 1;
+      buf_a.Bind(&config.output);
+
+      WebPIDecoder* const idec =
+          preparse_features
+              ? WebPIDecode(small_webp.data(), small_webp.size(), &config)
+              : WebPIDecode(nullptr, 0, &config);
+      ASSERT_NE(idec, nullptr);
+
+      size_t pos = 0;
+      VP8StatusCode status = VP8_STATUS_SUSPENDED;
+      if (preparse_features) {
+        // In slow-memory mode WebPIDecodedArea returns nullptr until done, so
+        // feed half the stream and replace final_output while suspended.
+        pos = small_webp.size() / 2;
+        status = WebPIAppend(idec, small_webp.data(), pos);
+        ASSERT_EQ(status, VP8_STATUS_SUSPENDED);
+      } else {
+        pos = FeedUntilOutputAllocated(idec, small_webp, /*step=*/24,
+                                       /*use_update=*/false);
+        ASSERT_LT(pos, small_webp.size());
+        CopyDecBufferPixelsTo(config.output, &buf_b);
+      }
+      buf_b.Bind(&config.output);
+
+      ASSERT_EQ(FeedRemaining(idec, small_webp, pos, /*step=*/24,
+                              /*use_update=*/false),
+                VP8_STATUS_OK);
+      EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+      EXPECT_TRUE(CompareDecBuffers(config.output, ref_small.output));
+      WebPIDelete(idec);
+      EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+
+      config.options.flip = 0;
+      EXPECT_EQ(WebPDecode(tall_webp.data(), tall_webp.size(), &config),
+                VP8_STATUS_OK);
+      EXPECT_TRUE(buf_b.DescriptorMatches(config.output));
+      WebPFreeDecBuffer(&config.output);
+    }
+    WebPFreeDecBuffer(&ref_small.output);
+  }
+}
+
+// Verifies that mid-stream
+// WebPIDecGetRGB()/WebPIDecGetYUVA()/WebPIDecodedArea() under options.flip = 1
+// return the flipped working view pointing at the already-decoded rows [0,
+// last_y) (no uninitialized reads for internal memory), keep external
+// config.output unflipped while returning &config.output for internal memory,
+// and return the unflipped descriptor upon completion.
+TEST(AdvancedApi, IncrementalFlipMidStreamGettersPointToDecodedRows) {
+  constexpr int kWidth = 64;
+  constexpr int kHeight = 64;
+
+  for (bool lossless : {false, true}) {
+    const std::vector<uint8_t> webp =
+        EncodeTestWebP(kWidth, kHeight, lossless, /*with_alpha=*/true,
+                       /*alpha_compression=*/1, /*alpha_filtering=*/0,
+                       /*partitions=*/0);
+    for (WEBP_CSP_MODE mode : {MODE_RGBA, MODE_YUVA}) {
+      WebPDecoderConfig ref_config;
+      ASSERT_TRUE(WebPInitDecoderConfig(&ref_config));
+      ref_config.output.colorspace = mode;
+      ASSERT_EQ(WebPDecode(webp.data(), webp.size(), &ref_config),
+                VP8_STATUS_OK);
+
+      for (int is_external : {0, 1}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "lossless=" << lossless << " mode=" << mode
+                     << " is_external=" << is_external);
+        ExternalDecBuffer ext_buf;
+        WebPDecoderConfig config;
+        ASSERT_TRUE(WebPInitDecoderConfig(&config));
+        config.options.flip = 1;
+        config.output.colorspace = mode;
+        if (is_external) {
+          ASSERT_TRUE(ext_buf.Init(kWidth, kHeight, mode, &config.output));
+        }
+
+        WebPIDecoder* const idec = WebPIDecode(nullptr, 0, &config);
+        ASSERT_NE(idec, nullptr);
+
+        bool checked_midstream = false;
+        size_t pos = 0;
+        VP8StatusCode status = VP8_STATUS_SUSPENDED;
+        while (pos < webp.size() && status == VP8_STATUS_SUSPENDED) {
+          const size_t chunk = std::min<size_t>(32, webp.size() - pos);
+          status = WebPIAppend(idec, webp.data() + pos, chunk);
+          pos += chunk;
+          ASSERT_TRUE(status == VP8_STATUS_SUSPENDED ||
+                      status == VP8_STATUS_OK);
+          if (status != VP8_STATUS_SUSPENDED || checked_midstream) continue;
+
+          int left = -1, top = -1, area_w = -1, area_h = -1;
+          const WebPDecBuffer* const area =
+              WebPIDecodedArea(idec, &left, &top, &area_w, &area_h);
+          if (area == nullptr || area_h <= 0 || area_h >= kHeight) continue;
+
+          EXPECT_EQ(left, 0);
+          EXPECT_EQ(top, 0);
+          EXPECT_EQ(area_w, kWidth);
+          EXPECT_EQ(area->is_external_memory, is_external);
+          // External config.output stays unflipped while suspended; internal
+          // memory flips config.output in place so WebPIDecodedArea() still
+          // returns &config.output.
+          if (is_external) {
+            EXPECT_TRUE(ext_buf.DescriptorMatches(config.output));
+          } else {
+            EXPECT_EQ(area, &config.output);
+            if (WebPIsRGBMode(mode)) {
+              EXPECT_LT(config.output.u.RGBA.stride, 0);
+            } else {
+              EXPECT_LT(config.output.u.YUVA.y_stride, 0);
+            }
+          }
+
+          int last_y = -1, w = -1, h = -1, stride = 0;
+          if (WebPIsRGBMode(mode)) {
+            const uint8_t* const rgba =
+                WebPIDecGetRGB(idec, &last_y, &w, &h, &stride);
+            ASSERT_NE(rgba, nullptr);
+            EXPECT_EQ(last_y, area_h);
+            EXPECT_EQ(w, kWidth);
+            EXPECT_EQ(h, kHeight);
+            EXPECT_LT(stride, 0);
+            EXPECT_TRUE(ComparePlane(ref_config.output.u.RGBA.rgba, rgba,
+                                     ref_config.output.u.RGBA.stride, stride,
+                                     kWidth * kModeBpp[mode], last_y));
+          } else {
+            uint8_t *u = nullptr, *v = nullptr, *a = nullptr;
+            int uv_stride = 0, a_stride = 0;
+            const uint8_t* const y =
+                WebPIDecGetYUVA(idec, &last_y, &u, &v, &a, &w, &h, &stride,
+                                &uv_stride, &a_stride);
+            ASSERT_NE(y, nullptr);
+            ASSERT_NE(u, nullptr);
+            ASSERT_NE(v, nullptr);
+            ASSERT_NE(a, nullptr);
+            EXPECT_EQ(last_y, area_h);
+            EXPECT_EQ(w, kWidth);
+            EXPECT_EQ(h, kHeight);
+            EXPECT_LT(stride, 0);
+            EXPECT_LT(uv_stride, 0);
+            EXPECT_LT(a_stride, 0);
+            const WebPYUVABuffer& ref = ref_config.output.u.YUVA;
+            EXPECT_TRUE(
+                ComparePlane(ref.y, y, ref.y_stride, stride, kWidth, last_y));
+            EXPECT_TRUE(ComparePlane(ref.u, u, ref.u_stride, uv_stride,
+                                     (kWidth + 1) / 2, last_y / 2));
+            EXPECT_TRUE(ComparePlane(ref.v, v, ref.v_stride, uv_stride,
+                                     (kWidth + 1) / 2, last_y / 2));
+            EXPECT_TRUE(
+                ComparePlane(ref.a, a, ref.a_stride, a_stride, kWidth, last_y));
+          }
+          checked_midstream = true;
+        }
+        EXPECT_TRUE(checked_midstream);
+        ASSERT_EQ(status, VP8_STATUS_OK);
+
+        // On completion, getters must return the unflipped caller descriptor.
+        int last_y = -1, w = -1, h = -1, stride = 0;
+        if (WebPIsRGBMode(mode)) {
+          const uint8_t* const rgba =
+              WebPIDecGetRGB(idec, &last_y, &w, &h, &stride);
+          EXPECT_EQ(rgba, config.output.u.RGBA.rgba);
+          EXPECT_EQ(stride, config.output.u.RGBA.stride);
+          EXPECT_GT(stride, 0);
+          EXPECT_EQ(last_y, kHeight);
+        } else {
+          uint8_t *u = nullptr, *v = nullptr, *a = nullptr;
+          int uv_stride = 0, a_stride = 0;
+          const uint8_t* const y =
+              WebPIDecGetYUVA(idec, &last_y, &u, &v, &a, &w, &h, &stride,
+                              &uv_stride, &a_stride);
+          EXPECT_EQ(y, config.output.u.YUVA.y);
+          EXPECT_EQ(stride, config.output.u.YUVA.y_stride);
+          EXPECT_GT(stride, 0);
+          EXPECT_EQ(last_y, kHeight);
+        }
+        if (is_external) {
+          EXPECT_TRUE(ext_buf.DescriptorMatches(config.output));
+        }
+
+        WebPIDelete(idec);
+        WebPFreeDecBuffer(&config.output);
+      }
+      WebPFreeDecBuffer(&ref_config.output);
+    }
+  }
 }

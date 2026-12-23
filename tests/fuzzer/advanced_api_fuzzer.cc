@@ -260,14 +260,28 @@ FUZZ_TEST(AdvancedApi, AdvancedApiTest)
 namespace {
 
 // Runs one incremental decode pass up to 'feed_limit' bytes via WebPIUpdate()
-// or WebPIAppend(), exercises the output query getters, and verifies that the
-// external output buffer descriptor is restored on completion, error, or
-// cancel.
+// or WebPIAppend(), optionally replacing the external output buffer mid-stream
+// while suspended, exercises the output query getters, and verifies that the
+// active external output buffer descriptor stays intact on completion, error,
+// or cancel.
 VP8StatusCode RunIncrementalWithExternalBuffer(
     const uint8_t* data, size_t feed_limit, bool use_update, uint8_t step_seed,
-    WebPDecoderConfig* config, const ExternalDecBuffer& ext_buf) {
+    WebPDecoderConfig* config, const ExternalDecBuffer& ext_buf,
+    ExternalDecBuffer* replacement_buf = nullptr, bool* switched = nullptr) {
+  if (switched != nullptr) *switched = false;
   WebPIDecoder* const idec = WebPIDecode(nullptr, 0, config);
   if (idec == nullptr) return VP8_STATUS_OUT_OF_MEMORY;
+
+  bool did_switch = false;
+  const auto maybe_rebind = [&](VP8StatusCode st) {
+    if (replacement_buf == nullptr || did_switch || st != VP8_STATUS_SUSPENDED)
+      return;
+    if (WebPIDecodedArea(idec, nullptr, nullptr, nullptr, nullptr) != nullptr) {
+      EXPECT_TRUE(ext_buf.DescriptorMatches(config->output));
+      replacement_buf->Bind(&config->output);
+      did_switch = true;
+    }
+  };
 
   VP8StatusCode status = VP8_STATUS_SUSPENDED;
   size_t step = 1 + (step_seed % 64);
@@ -275,6 +289,7 @@ VP8StatusCode RunIncrementalWithExternalBuffer(
     size_t avail = std::min(step, feed_limit);
     while (true) {
       status = WebPIUpdate(idec, data, avail);
+      maybe_rebind(status);
       if (status != VP8_STATUS_SUSPENDED || avail == feed_limit) break;
       avail = std::min(avail * 2, feed_limit);
     }
@@ -283,11 +298,14 @@ VP8StatusCode RunIncrementalWithExternalBuffer(
     while (status == VP8_STATUS_SUSPENDED) {
       const size_t chunk = std::min(step, feed_limit - pos);
       status = WebPIAppend(idec, data + pos, chunk);
+      maybe_rebind(status);
       pos += chunk;
       if (pos == feed_limit || chunk == 0) break;
       step *= 2;
     }
   }
+  if (switched != nullptr) *switched = did_switch;
+  const ExternalDecBuffer& active_buf = did_switch ? *replacement_buf : ext_buf;
 
   // Fuzz the output getters across all states; status cannot be asserted
   // VP8_STATUS_OK here because this fuzzer intentionally tests corrupt inputs,
@@ -316,21 +334,21 @@ VP8StatusCode RunIncrementalWithExternalBuffer(
   // On completion or bitstream error, IDecError()/FinishDecoding() must have
   // already restored the external buffer even before WebPIDelete().
   if (status == VP8_STATUS_OK || status == VP8_STATUS_BITSTREAM_ERROR) {
-    EXPECT_TRUE(ext_buf.DescriptorMatches(config->output));
+    EXPECT_TRUE(active_buf.DescriptorMatches(config->output));
   }
   WebPIDelete(idec);
   WebPFreeDecBuffer(&config->output);
   EXPECT_NE(status, VP8_STATUS_NOT_ENOUGH_DATA);
   EXPECT_NE(status, VP8_STATUS_USER_ABORT);
-  EXPECT_TRUE(ext_buf.DescriptorMatches(config->output));
+  EXPECT_TRUE(active_buf.DescriptorMatches(config->output));
   return status;
 }
 
 // Fuzzes incremental decoding into caller-owned external memory
 // (is_external_memory = 1 or 2) with flip, cropping/scaling, padded strides,
-// optional early cancellation while suspended, and subsequent WebPDecoderConfig
-// reuse at full image height, cross-checking successful outputs against
-// one-shot WebPDecode().
+// optional early cancellation and mid-stream buffer replacement while
+// suspended, and subsequent WebPDecoderConfig reuse at full image height,
+// cross-checking successful outputs against one-shot WebPDecode().
 void IncrementalExternalMemoryTest(
     std::string_view blob, uint8_t factor_u8, uint8_t cancel_u8, int colorspace,
     int external_memory_mode, bool use_update, uint8_t extra_stride,
@@ -392,19 +410,40 @@ void IncrementalExternalMemoryTest(
     return;
   }
 
+  ExternalDecBuffer ext_buf_b;
+  ExternalDecBuffer* replacement_buf = nullptr;
+  if (!undersized && (cancel_u8 & 1) != 0) {
+    const uint8_t alt_stride = extra_stride ^ 0x15;
+    const StridePadding pad_b{/*y_or_rgba=*/alt_stride & 31,
+                              /*u=*/(alt_stride >> 1) & 15,
+                              /*v=*/(alt_stride >> 2) & 15,
+                              /*a=*/(alt_stride >> 3) & 31};
+    if (ext_buf_b.Init(buf_w, alloc_h, mode, /*out=*/nullptr,
+                       external_memory_mode, pad_b)) {
+      replacement_buf = &ext_buf_b;
+    }
+  }
+
   // Pass 1: incremental decode with fuzzed options (including flip, crop,
-  // scale) and optional early cancellation while suspended.
+  // scale) and optional early cancellation / mid-stream buffer replacement.
   const size_t feed_limit =
       (cancel_u8 < 128) ? std::max<size_t>(1, (size * cancel_u8) / 128) : size;
+  bool switched = false;
   (void)RunIncrementalWithExternalBuffer(data, feed_limit, use_update,
-                                         step_seed, &config, ext_buf);
+                                         step_seed, &config, ext_buf,
+                                         replacement_buf, &switched);
+  const ExternalDecBuffer& pass2_buf = switched ? ext_buf_b : ext_buf;
 
-  // Pass 2: reuse the same config and external buffer at full image height
-  // (taller whenever Pass 1 cropped or downscaled) with the other feed mode.
+  // Pass 2: reuse the same config and active external buffer at full image
+  // height (taller whenever Pass 1 cropped or downscaled) with the other feed
+  // mode and optionally toggled flip.
   config.options.use_cropping = 0;
   config.options.use_scaling = 0;
+  if ((cancel_u8 & 2) != 0) {
+    config.options.flip = config.options.flip ? 0 : 1;
+  }
   const VP8StatusCode status2 = RunIncrementalWithExternalBuffer(
-      data, size, !use_update, step_seed, &config, ext_buf);
+      data, size, !use_update, step_seed, &config, pass2_buf);
 
   if (status2 == VP8_STATUS_OK) {
     WebPDecoderConfig ref_config;
