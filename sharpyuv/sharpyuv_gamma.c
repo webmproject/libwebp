@@ -140,11 +140,18 @@ static WEBP_INLINE uint32_t FixedPointInterpolation(
   return result;
 }
 
+#define CLAMP(x, low, high) \
+  (((x) < (low)) ? (low) : (((high) < (x)) ? (high) : (x)))
+
 static uint32_t ToLinear(
     uint16_t v, int bit_depth,
     const uint32_t* WEBP_COUNTED_BY(GAMMA_TO_LINEAR_TAB_SIZE + 2) tab) {
-  const int shift = GAMMA_TO_LINEAR_TAB_BITS - bit_depth;
-  assert(v <= ((1 << bit_depth) - 1));
+  uint16_t max_v;
+  int shift;
+  bit_depth = CLAMP(bit_depth, 1, GAMMA_TO_LINEAR_BITS);
+  max_v = (uint16_t)((1u << bit_depth) - 1u);
+  if (v > max_v) v = max_v;
+  shift = GAMMA_TO_LINEAR_TAB_BITS - bit_depth;
   if (shift >= 0) {
     // shift == 0 is a direct lookup, no need for interpolation
     return tab[v << shift];
@@ -156,9 +163,12 @@ static uint32_t ToLinear(
 static uint16_t FromLinear(
     uint32_t value, int bit_depth,
     const uint32_t* WEBP_COUNTED_BY(LINEAR_TO_GAMMA_TAB_SIZE + 2) tab) {
-  const uint32_t max = (1 << bit_depth) - 1;
+  const uint32_t max_value = 1u << GAMMA_TO_LINEAR_BITS;
+  uint32_t max;
   uint32_t v;
-  assert(value <= (1 << GAMMA_TO_LINEAR_BITS));
+  bit_depth = CLAMP(bit_depth, 1, GAMMA_TO_LINEAR_BITS);
+  max = (1u << bit_depth) - 1u;
+  if (value > max_value) value = max_value;
   v = FixedPointInterpolation(value, tab, LINEAR_TO_GAMMA_TAB_SIZE + 2,
                               (GAMMA_TO_LINEAR_BITS - LINEAR_TO_GAMMA_TAB_BITS),
                               bit_depth - GAMMA_TO_LINEAR_BITS);
@@ -167,8 +177,6 @@ static uint16_t FromLinear(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-#define CLAMP(x, low, high) \
-  (((x) < (low)) ? (low) : (((high) < (x)) ? (high) : (x)))
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 
@@ -344,6 +352,7 @@ static float FromLinearHlg(float linear) {
 uint32_t SharpYuvGammaToLinear(uint16_t v, int bit_depth,
                                SharpYuvTransferFunctionType transfer_type) {
   float v_float, linear;
+  uint16_t max_v;
   if (transfer_type == kSharpYuvTransferFunctionBt709 ||
       transfer_type == kSharpYuvTransferFunctionBt601 ||
       transfer_type == kSharpYuvTransferFunctionBt2020_10Bit ||
@@ -353,7 +362,13 @@ uint32_t SharpYuvGammaToLinear(uint16_t v, int bit_depth,
   if (transfer_type == kSharpYuvTransferFunctionSrgb) {
     return ToLinear(v, bit_depth, kGammaToLinearTabSrgb);
   }
-  v_float = (float)v / ((1 << bit_depth) - 1);
+  if (transfer_type == kSharpYuvTransferFunctionLinear) {
+    return v;
+  }
+  bit_depth = CLAMP(bit_depth, 1, GAMMA_TO_LINEAR_BITS);
+  max_v = (uint16_t)((1u << bit_depth) - 1u);
+  if (v > max_v) v = max_v;
+  v_float = (float)v / max_v;
   switch (transfer_type) {
     case kSharpYuvTransferFunctionBt470M:
       linear = ToLinear470M(v_float);
@@ -364,8 +379,6 @@ uint32_t SharpYuvGammaToLinear(uint16_t v, int bit_depth,
     case kSharpYuvTransferFunctionSmpte240:
       linear = ToLinearSmpte240(v_float);
       break;
-    case kSharpYuvTransferFunctionLinear:
-      return v;
     case kSharpYuvTransferFunctionLog100:
       linear = ToLinearLog100(v_float);
       break;
@@ -407,6 +420,9 @@ uint16_t SharpYuvLinearToGamma(uint32_t v, int bit_depth,
   if (transfer_type == kSharpYuvTransferFunctionSrgb) {
     return FromLinear(v, bit_depth, kLinearToGammaTabSrgb);
   }
+  if (transfer_type == kSharpYuvTransferFunctionLinear) {
+    return v;
+  }
   v_float = (float)v / ((1 << 16) - 1);
   switch (transfer_type) {
     case kSharpYuvTransferFunctionBt470M:
@@ -418,8 +434,6 @@ uint16_t SharpYuvLinearToGamma(uint32_t v, int bit_depth,
     case kSharpYuvTransferFunctionSmpte240:
       linear = FromLinearSmpte240(v_float);
       break;
-    case kSharpYuvTransferFunctionLinear:
-      return v;
     case kSharpYuvTransferFunctionLog100:
       linear = FromLinearLog100(v_float);
       break;
@@ -446,5 +460,6 @@ uint16_t SharpYuvLinearToGamma(uint32_t v, int bit_depth,
       linear = 0;
       break;
   }
-  return (uint16_t)Roundf(linear * ((1 << bit_depth) - 1));
+  bit_depth = CLAMP(bit_depth, 1, GAMMA_TO_LINEAR_BITS);
+  return (uint16_t)Roundf(CLAMP(linear, 0.f, 1.f) * ((1u << bit_depth) - 1u));
 }

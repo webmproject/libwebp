@@ -505,6 +505,71 @@ TEST(SharpYuvGammaToLinear, ToGammaHasCorrectShape) {
   }
 }
 
+TEST(SharpYuvGammaToLinear, ClampsOutOfRangeInputs) {
+  SharpYuvInitGammaTables();
+
+  for (const SharpYuvTransferFunctionType tf :
+       {kSharpYuvTransferFunctionBt709, kSharpYuvTransferFunctionSrgb}) {
+    EXPECT_EQ(SharpYuvGammaToLinear(257, 8, tf),
+              SharpYuvGammaToLinear(255, 8, tf));
+    EXPECT_EQ(SharpYuvGammaToLinear(UINT16_MAX, 8, tf),
+              SharpYuvGammaToLinear(255, 8, tf));
+    EXPECT_EQ(SharpYuvLinearToGamma(65792, 8, tf),
+              SharpYuvLinearToGamma(1u << 16, 8, tf));
+    EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, 8, tf),
+              SharpYuvLinearToGamma(1u << 16, 8, tf));
+    for (const int bd : {INT_MIN, -1, 0}) {
+      EXPECT_EQ(SharpYuvGammaToLinear(257, bd, tf),
+                SharpYuvGammaToLinear(1, 1, tf));
+      EXPECT_EQ(SharpYuvLinearToGamma(65792, bd, tf),
+                SharpYuvLinearToGamma(1u << 16, 1, tf));
+    }
+    for (const int bd : {17, 32, INT_MAX}) {
+      EXPECT_EQ(SharpYuvGammaToLinear(UINT16_MAX, bd, tf),
+                SharpYuvGammaToLinear(UINT16_MAX, 16, tf));
+      EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, bd, tf),
+                SharpYuvLinearToGamma(1u << 16, 16, tf));
+    }
+  }
+
+  for (const SharpYuvTransferFunctionType tf :
+       {kSharpYuvTransferFunctionHlg, kSharpYuvTransferFunctionIec61966,
+        kSharpYuvTransferFunctionSmpte428}) {
+    EXPECT_EQ(SharpYuvGammaToLinear(257, 8, tf),
+              SharpYuvGammaToLinear(255, 8, tf));
+    EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, 8, tf), 255);
+    EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, 16, tf), UINT16_MAX);
+    for (const int bd : {INT_MIN, -1, 0}) {
+      EXPECT_EQ(SharpYuvGammaToLinear(257, bd, tf),
+                SharpYuvGammaToLinear(1, 1, tf));
+      EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, bd, tf), 1);
+    }
+    for (const int bd : {17, 32, INT_MAX}) {
+      EXPECT_EQ(SharpYuvGammaToLinear(UINT16_MAX, bd, tf),
+                SharpYuvGammaToLinear(UINT16_MAX, 16, tf));
+      EXPECT_EQ(SharpYuvLinearToGamma(UINT32_MAX, bd, tf), UINT16_MAX);
+    }
+  }
+
+  // Linear transfer returns the input without clamping to bit_depth.
+  EXPECT_EQ(SharpYuvGammaToLinear(257, 0, kSharpYuvTransferFunctionLinear),
+            257u);
+  EXPECT_EQ(SharpYuvLinearToGamma(65792, 0, kSharpYuvTransferFunctionLinear),
+            256);
+
+  // SMPTE 428 linear values above 65536 are preserved on the float path.
+  EXPECT_EQ(
+      SharpYuvGammaToLinear(UINT16_MAX, 16, kSharpYuvTransferFunctionSmpte428),
+      71501u);
+  EXPECT_LT(
+      SharpYuvLinearToGamma(1u << 16, 16, kSharpYuvTransferFunctionSmpte428),
+      UINT16_MAX);
+  EXPECT_EQ(SharpYuvLinearToGamma(71501, 16, kSharpYuvTransferFunctionSmpte428),
+            UINT16_MAX);
+  EXPECT_EQ(SharpYuvLinearToGamma(71501, 8, kSharpYuvTransferFunctionSmpte428),
+            255);
+}
+
 TEST(SharpYuvTest, Issue508312479) {
   const int width = 4;
   const int height = 4;
