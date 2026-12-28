@@ -11,7 +11,6 @@
 
 #include "sharpyuv/sharpyuv_csp.h"
 
-#include <assert.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -27,15 +26,17 @@ void SharpYuvComputeConversionMatrix(const SharpYuvColorSpace* yuv_color_space,
   const float cb = 0.5f / (1.0f - kb);
   const float cr = 0.5f / (1.0f - kr);
 
-  const int shift = yuv_color_space->bit_depth - 8;
+  const int raw_bit_depth = yuv_color_space->bit_depth;
+  const int bit_depth =
+      raw_bit_depth < 8 ? 8 : (raw_bit_depth > 12 ? 12 : raw_bit_depth);
+  const int shift = bit_depth - 8;
 
-  const float denom = (float)((1 << yuv_color_space->bit_depth) - 1);
+  const float denom = (float)((1 << bit_depth) - 1);
   float scale_y = 1.0f;
   float add_y = 0.0f;
   float scale_u = cb;
   float scale_v = cr;
   float add_uv = (float)(128 << shift);
-  assert(yuv_color_space->bit_depth >= 8);
 
   if (yuv_color_space->range == kSharpYuvRangeLimited) {
     scale_y *= (219 << shift) / denom;

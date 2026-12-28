@@ -358,6 +358,41 @@ TEST(CreateSharpYuvConversionMatrix, Rec709Full) {
   ExpectMatricesEqual(computed_matrix, *reference_matrix);
 }
 
+TEST(CreateSharpYuvConversionMatrix, ClampsBitDepth) {
+  for (const SharpYuvRange range :
+       {kSharpYuvRangeFull, kSharpYuvRangeLimited}) {
+    SCOPED_TRACE(absl::StrCat("range: ", range));
+    const auto compute = [range](int bit_depth) {
+      const SharpYuvColorSpace yuv_coeff{0.2990f, 0.1140f, bit_depth, range};
+      SharpYuvConversionMatrix matrix;
+      SharpYuvComputeConversionMatrix(&yuv_coeff, &matrix);
+      return matrix;
+    };
+
+    const SharpYuvConversionMatrix expected8 = compute(8);
+    const SharpYuvConversionMatrix expected10 = compute(10);
+    const SharpYuvConversionMatrix expected12 = compute(12);
+    const SharpYuvConversionMatrix* const reference8 =
+        SharpYuvGetConversionMatrix(range == kSharpYuvRangeFull
+                                        ? kSharpYuvMatrixRec601Full
+                                        : kSharpYuvMatrixRec601Limited);
+    ASSERT_NE(reference8, nullptr);
+    ExpectMatricesEqual(expected8, *reference8);
+    EXPECT_EQ(expected8.rgb_to_u[3], 128 << 16);
+    EXPECT_EQ(expected10.rgb_to_u[3], 512 << 16);
+    EXPECT_EQ(expected12.rgb_to_u[3], 2048 << 16);
+
+    for (const int bit_depth : {INT_MIN, -1, 0, 7}) {
+      SCOPED_TRACE(absl::StrCat("bit_depth: ", bit_depth));
+      ExpectMatricesEqual(compute(bit_depth), expected8);
+    }
+    for (const int bit_depth : {13, 16, 31, 32, INT_MAX}) {
+      SCOPED_TRACE(absl::StrCat("bit_depth: ", bit_depth));
+      ExpectMatricesEqual(compute(bit_depth), expected12);
+    }
+  }
+}
+
 uint8_t RGBToYUVComponent(const uint8_t rgb[3], const int coeffs[4]) {
   const int luma = coeffs[0] * (int)rgb[0] + coeffs[1] * (int)rgb[1] +
                    coeffs[2] * (int)rgb[2] + coeffs[3];
