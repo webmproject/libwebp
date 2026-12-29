@@ -556,9 +556,12 @@ int VP8ProcessRow(VP8Decoder* const dec, VP8Io* const io) {
       ctx->mb_y = dec->mb_y;
       ctx->filter_row = filter_row;
       if (dec->mt_method == 2) {  // swap macroblock data
-        VP8MBData* const tmp = ctx->mb_data;
+        VP8MBData* WEBP_BIDI_INDEXABLE const tmp = ctx->mb_data;
+        const size_t tmp_count = ctx->mb_data_count;
         ctx->mb_data = dec->mb_data;
+        ctx->mb_data_count = dec->mb_data_count;
         dec->mb_data = tmp;
+        dec->mb_data_count = tmp_count;
       } else {
         // perform reconstruction directly in main thread
         ReconstructRow(dec, ctx);
@@ -787,10 +790,20 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   dec->yuv_b = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, mem, yuv_size);
   mem += yuv_size;
 
-  dec->mb_data = (VP8MBData*)mem;
-  dec->thread_ctx.mb_data = (VP8MBData*)mem;
-  if (dec->mt_method == 2) {
-    dec->thread_ctx.mb_data += mb_w;
+  // 'mem' is an unsafe cursor into dec->mem; each row holds mb_w entries.
+  {
+    const size_t mb_data_row_size = mb_w * sizeof(*dec->mb_data);
+    VP8MBData* WEBP_BIDI_INDEXABLE const mb_data =
+        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(VP8MBData*, mem, mb_data_row_size);
+    VP8MBData* WEBP_BIDI_INDEXABLE const ctx_mb_data =
+        (dec->mt_method == 2)
+            ? WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
+                  VP8MBData*, mem + mb_data_row_size, mb_data_row_size)
+            : mb_data;
+    dec->mb_data_count = mb_w;
+    dec->mb_data = mb_data;
+    dec->thread_ctx.mb_data_count = mb_w;
+    dec->thread_ctx.mb_data = ctx_mb_data;
   }
   mem += mb_data_size;
 

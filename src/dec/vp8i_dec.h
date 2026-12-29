@@ -170,12 +170,14 @@ typedef struct {
 
 // Persistent information needed by the parallel processing
 typedef struct {
-  int id;              // cache row to process (in [0..2])
-  int mb_y;            // macroblock position of the row
-  int filter_row;      // true if row-filtering is needed
-  VP8FInfo* f_info;    // filter strengths (swapped with dec->f_info)
-  VP8MBData* mb_data;  // reconstruction data (swapped with dec->mb_data)
-  VP8Io io;            // copy of the VP8Io to pass to put()
+  int id;            // cache row to process (in [0..2])
+  int mb_y;          // macroblock position of the row
+  int filter_row;    // true if row-filtering is needed
+  VP8FInfo* f_info;  // filter strengths (swapped with dec->f_info)
+  // reconstruction data (swapped with dec->mb_data)
+  VP8MBData* WEBP_COUNTED_BY_OR_NULL(mb_data_count) mb_data;
+  size_t mb_data_count;
+  VP8Io io;  // copy of the VP8Io to pass to put()
 } VP8ThreadContext;
 
 // Saved top samples, per macroblock. Fits into a cache-line.
@@ -257,8 +259,10 @@ struct VP8Decoder {
   size_t mem_size;
 
   // Per macroblock non-persistent infos.
-  int mb_x, mb_y;      // current position, in macroblock units
-  VP8MBData* mb_data;  // parsed reconstruction data
+  int mb_x, mb_y;  // current position, in macroblock units
+  // parsed reconstruction data
+  VP8MBData* WEBP_COUNTED_BY_OR_NULL(mb_data_count) mb_data;
+  size_t mb_data_count;
 
   // Filtering side-info
   int filter_type;                          // 0=off, 1=simple, 2=complex

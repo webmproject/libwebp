@@ -546,9 +546,9 @@ WEBP_NODISCARD static int ParseResiduals(VP8Decoder* const dec, VP8MB* const mb,
                                          VP8BitReader* const token_br) {
   const VP8BandProbas*(*const bands)[16 + 1] = dec->proba.bands_ptr;
   const VP8BandProbas* const* ac_proba;
-  VP8MBData* const block = dec->mb_data + dec->mb_x;
+  VP8MBData* WEBP_BIDI_INDEXABLE const block = dec->mb_data + dec->mb_x;
   const VP8QuantMatrix* const q = &dec->dqm[block->segment];
-  int16_t* dst = block->coeffs;
+  int16_t* WEBP_BIDI_INDEXABLE dst = block->coeffs;
   VP8MB* const left_mb = dec->mb_info - 1;
   uint8_t tnz, lnz;
   uint32_t non_zero_y = 0;
@@ -557,7 +557,7 @@ WEBP_NODISCARD static int ParseResiduals(VP8Decoder* const dec, VP8MB* const mb,
   uint32_t out_t_nz, out_l_nz;
   int first;
 
-  WEBP_UNSAFE_MEMSET(dst, 0, 384 * sizeof(*dst));
+  memset(dst, 0, 384 * sizeof(*dst));
   if (!block->is_i4x4) {  // parse DC
     int16_t dc[16] = {0};
     const int ctx = mb->nz_dc + left_mb->nz_dc;
