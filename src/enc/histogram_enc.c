@@ -237,40 +237,30 @@ void VP8LHistogramStoreRefs(const VP8LBackwardRefs* const refs,
 // -----------------------------------------------------------------------------
 // Entropy-related functions.
 
+// Refines Shannon entropy to account for Huffman coding's >= 1 bit/symbol
+// constraint. When one symbol accounts for more than half of the population
+// (max_val > sum - max_val), an optimal Huffman tree assigns it a 1-bit code,
+// so the binary split {max_symbol vs. rest} costs 'sum' bits instead of its
+// binary entropy H_bin(max_val, rest), while the remaining symbols retain
+// their conditional entropy H - H_bin(max_val, rest).
 static WEBP_INLINE uint64_t BitsEntropyRefine(const VP8LBitEntropy* entropy) {
-  uint64_t mix;
-  if (entropy->nonzeros < 5) {
-    if (entropy->nonzeros <= 1) {
-      return 0;
-    }
-    // Two symbols, they will be 0 and 1 in a Huffman code.
-    // Let's mix in a bit of entropy to favor good clustering when
-    // distributions of these are combined.
-    if (entropy->nonzeros == 2) {
-      return DivRound(99 * ((uint64_t)entropy->sum << LOG_2_PRECISION_BITS) +
-                          entropy->entropy,
-                      100);
-    }
-    // No matter what the entropy says, we cannot be better than min_limit
-    // with Huffman coding. I am mixing a bit of entropy into the
-    // min_limit since it produces much better (~0.5 %) compression results
-    // perhaps because of better entropy clustering.
-    if (entropy->nonzeros == 3) {
-      mix = 950;
-    } else {
-      mix = 700;  // nonzeros == 4.
-    }
-  } else {
-    mix = 627;
+  if (entropy->nonzeros <= 1) return 0;
+  if (entropy->nonzeros == 2) {
+    return (uint64_t)entropy->sum << LOG_2_PRECISION_BITS;
   }
-
   {
-    uint64_t min_limit = (uint64_t)(2 * entropy->sum - entropy->max_val)
-                         << LOG_2_PRECISION_BITS;
-    min_limit =
-        DivRound(mix * min_limit + (1000 - mix) * entropy->entropy, 1000);
-    return (entropy->entropy < min_limit) ? min_limit : entropy->entropy;
+    const uint32_t rest = entropy->sum - entropy->max_val;
+    if (entropy->max_val > rest) {
+      const uint64_t sum_bits = (uint64_t)entropy->sum << LOG_2_PRECISION_BITS;
+      const uint64_t h_bin = VP8LFastSLog2(entropy->sum) -
+                             VP8LFastSLog2(entropy->max_val) -
+                             VP8LFastSLog2(rest);
+      if (sum_bits > h_bin) {
+        return entropy->entropy + (sum_bits - h_bin);
+      }
+    }
   }
+  return entropy->entropy;
 }
 
 uint64_t VP8LBitsEntropy(const uint32_t* const array, int n) {
