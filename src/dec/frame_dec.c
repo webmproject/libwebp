@@ -58,7 +58,7 @@ static void Copy32b(uint8_t* const WEBP_COUNTED_BY(4) dst,
 // Returns 'ptr', which points into the cache rows, with the bounds of the
 // whole cache area (dec->cache).
 static WEBP_INLINE uint8_t* WEBP_BIDI_INDEXABLE
-CachePtr(const VP8Decoder* const dec, const uint8_t* const ptr) {
+CachePtr(const VP8Decoder* const dec, uint8_t* const ptr) {
   return dec->cache + (ptr - dec->cache);
 }
 
@@ -516,7 +516,7 @@ WEBP_NODISCARD static int FinishRow(void* arg1, void* arg2) {
   }
   // rotate top samples if needed
   if (cache_id + 1 == dec->num_caches) {
-    if (!is_last_row) {
+    if (!is_last_row && dec->filter_type != 0) {
       memcpy(CachePtr(dec, dec->cache_y - ysize),
              CachePtr(dec, ydst + 16 * dec->cache_y_stride), ysize);
       memcpy(CachePtr(dec, dec->cache_u - uvsize),
