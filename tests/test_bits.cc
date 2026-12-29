@@ -11,6 +11,7 @@
 //
 //  speed test for boolean decoder
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -31,7 +32,9 @@
 #include "gtest/gtest.h"
 #include "src/utils/bit_reader_utils.h"
 #include "src/utils/bit_writer_utils.h"
+#include "src/utils/palette.h"
 #include "src/utils/utils.h"
+#include "src/webp/encode.h"
 #include "src/webp/types.h"
 
 ABSL_FLAG(int, num_tests, 10,
@@ -627,6 +630,183 @@ TEST(Utils, WebPCopyPlane) {
   WebPCopyPlane(src, 4, dst, 4, 3, 2);
   const uint8_t expected[8] = {1, 2, 3, 0xdd, 5, 6, 7, 0x22};
   EXPECT_EQ(std::memcmp(dst, expected, sizeof(dst)), 0);
+
+  // Flipped (negative) strides must not advance past the start of the buffer.
+  const uint8_t flipped_src[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  uint8_t flipped_dst[12];
+  std::memset(flipped_dst, 0xee, sizeof(flipped_dst));
+  WebPCopyPlane(flipped_src + 8, -4, flipped_dst + 8, -4, 4, 3);
+  EXPECT_EQ(std::memcmp(flipped_src, flipped_dst, sizeof(flipped_src)), 0);
+
+  // Padded stride with tight allocation (no trailing stride padding after the
+  // last row) must not advance past the end of the buffer.
+  const uint8_t tight_src[12] = {1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8};
+  uint8_t tight_dst[12];
+  std::memset(tight_dst, 0xaa, sizeof(tight_dst));
+  WebPCopyPlane(tight_src, 8, tight_dst, 8, 4, 2);
+  const uint8_t tight_expected[12] = {1,    2,    3, 4, 0xaa, 0xaa,
+                                      0xaa, 0xaa, 5, 6, 7,    8};
+  EXPECT_EQ(std::memcmp(tight_dst, tight_expected, sizeof(tight_dst)), 0);
+}
+
+TEST(BitWriter, AppendWraparoundRejected) {
+  VP8BitWriter bw;
+  ASSERT_TRUE(VP8BitWriterInit(&bw, 16));
+  const uint8_t payload[16] = {1, 2,  3,  4,  5,  6,  7,  8,
+                               9, 10, 11, 12, 13, 14, 15, 16};
+  ASSERT_TRUE(VP8BitWriterAppend(&bw, payload, sizeof(payload)));
+  ASSERT_EQ(VP8BitWriterSize(&bw), 16u);
+
+  const size_t huge_size = std::numeric_limits<size_t>::max() - 8;
+  EXPECT_FALSE(VP8BitWriterAppend(&bw, payload, huge_size));
+  EXPECT_EQ(bw.error, 1);
+  EXPECT_EQ(VP8BitWriterSize(&bw), 16u);
+  EXPECT_EQ(std::memcmp(VP8BitWriterBuf(&bw), payload, sizeof(payload)), 0);
+  VP8BitWriterWipeOut(&bw);
+
+  EXPECT_FALSE(VP8BitWriterInit(&bw, std::numeric_limits<size_t>::max()));
+  EXPECT_EQ(bw.error, 1);
+  VP8BitWriterWipeOut(&bw);
+}
+
+TEST(BitWriter, VP8LRoundingWraparoundAndClone) {
+  VP8LBitWriter bw;
+  const size_t kHugeSizes[] = {
+      std::numeric_limits<size_t>::max() - 1024,
+      std::numeric_limits<size_t>::max() - 1023,
+      std::numeric_limits<size_t>::max() - 512,
+      std::numeric_limits<size_t>::max(),
+  };
+  for (size_t huge_size : kHugeSizes) {
+    EXPECT_FALSE(VP8LBitWriterInit(&bw, huge_size));
+    EXPECT_EQ(bw.error, 1);
+    EXPECT_EQ(bw.buf, nullptr);
+    VP8LBitWriterWipeOut(&bw);
+  }
+
+  // Cloning a zeroed (NULL-buf) writer must not pass NULL to memcpy().
+  VP8LBitWriter empty;
+  std::memset(&empty, 0, sizeof(empty));
+  VP8LBitWriter dst;
+  ASSERT_TRUE(VP8LBitWriterInit(&dst, 0));
+  ASSERT_TRUE(VP8LBitWriterClone(&empty, &dst));
+  EXPECT_EQ(VP8LBitWriterNumBytes(&dst), 0u);
+  EXPECT_EQ(dst.error, 0);
+
+  VP8LBitWriter src;
+  ASSERT_TRUE(VP8LBitWriterInit(&src, 64));
+  VP8LPutBits(&src, 0x155u, 9);
+  VP8LPutBits(&src, 0x2aau, 10);
+  ASSERT_TRUE(VP8LBitWriterClone(&src, &dst));
+  uint8_t* const src_out = VP8LBitWriterFinish(&src);
+  uint8_t* const dst_out = VP8LBitWriterFinish(&dst);
+  ASSERT_NE(src_out, nullptr);
+  ASSERT_NE(dst_out, nullptr);
+  ASSERT_EQ(VP8LBitWriterNumBytes(&src), VP8LBitWriterNumBytes(&dst));
+  EXPECT_EQ(std::memcmp(src_out, dst_out, VP8LBitWriterNumBytes(&src)), 0);
+
+  VP8LBitWriterWipeOut(&src);
+  VP8LBitWriterWipeOut(&dst);
+}
+
+TEST(BitWriter, VP8LPutBitsFlushBitsResetsStateOnError) {
+  VP8LBitWriter bw;
+  // Error state with a full buffer triggers the cold resize check and resets
+  // bits/used without reallocating.
+  ASSERT_TRUE(VP8LBitWriterInit(&bw, 64));
+  const size_t initial_cap = static_cast<size_t>(bw.end - bw.buf);
+  bw.cur = bw.end;
+  bw.error = 1;
+  bw.used = VP8L_WRITER_BITS;
+  bw.bits = 0x12345678u;
+
+  for (int i = 0; i < 64; ++i) {
+    VP8LPutBits(&bw, 0xffu, 8);
+    ASSERT_LT(bw.used, VP8L_WRITER_MAX_BITS);
+  }
+  EXPECT_EQ(bw.error, 1);
+  EXPECT_EQ(static_cast<size_t>(bw.end - bw.buf), initial_cap);
+  VP8LBitWriterWipeOut(&bw);
+
+  // Error state with an unallocated buffer (buf == end == NULL) must also
+  // skip resizing and reset bits/used without dereferencing NULL.
+  std::memset(&bw, 0, sizeof(bw));
+  bw.error = 1;
+  bw.used = VP8L_WRITER_BITS;
+  bw.bits = 0x12345678u;
+  for (int i = 0; i < 64; ++i) {
+    VP8LPutBits(&bw, 0xffu, 8);
+    ASSERT_LT(bw.used, VP8L_WRITER_MAX_BITS);
+  }
+  EXPECT_EQ(VP8LBitWriterFinish(&bw), nullptr);
+  EXPECT_EQ(bw.buf, nullptr);
+  VP8LBitWriterWipeOut(&bw);
+}
+
+TEST(Utils, PaletteSortModifiedZengNoDeltaOverflow) {
+  constexpr uint32_t kNumColors = 256;
+  constexpr int kWidth = 1024;
+  constexpr int kCheckerRows = 4250;
+  constexpr int kMidColors = kNumColors - 4;  // 252
+  constexpr int kHeight = kCheckerRows + kMidColors * 2 + 2 + kCheckerRows;
+
+  uint32_t palette_in[kNumColors];
+  uint32_t palette_out[kNumColors];
+  for (uint32_t i = 0; i < kNumColors; ++i) {
+    palette_in[i] = 0xff000000u | i;
+  }
+
+  std::vector<uint32_t> argb(static_cast<size_t>(kWidth) * kHeight);
+  int y = 0;
+  // Top checkerboard: highest co-occurrence pair (c0, c1).
+  for (; y < kCheckerRows; ++y) {
+    uint32_t* const row = argb.data() + static_cast<size_t>(y) * kWidth;
+    for (int x = 0; x < kWidth; ++x) {
+      row[x] = palette_in[(x ^ y) & 1];
+    }
+  }
+  // Middle strips: each u_k touches only c0 (> kWidth edges), placed before Y.
+  for (int k = 0; k < kMidColors; ++k) {
+    uint32_t* const sep = argb.data() + static_cast<size_t>(y++) * kWidth;
+    std::fill_n(sep, kWidth, palette_in[0]);
+    uint32_t* const strip = argb.data() + static_cast<size_t>(y++) * kWidth;
+    for (int x = 0; x < kWidth; ++x) {
+      strip[x] = (x & 1) ? palette_in[2 + k] : palette_in[0];
+    }
+  }
+  // Separator rows: c0 touches Y along kWidth pixels (< u_k's 2047 edges);
+  // X touches only Y.
+  std::fill_n(argb.data() + static_cast<size_t>(y++) * kWidth, kWidth,
+              palette_in[0]);
+  std::fill_n(argb.data() + static_cast<size_t>(y++) * kWidth, kWidth,
+              palette_in[254]);
+  // Bottom checkerboard: (Y, X) placed last at n = 255 where
+  // |delta| = 254 * cooccurrence[X, Y] > INT32_MAX.
+  for (; y < kHeight; ++y) {
+    uint32_t* const row = argb.data() + static_cast<size_t>(y) * kWidth;
+    for (int x = 0; x < kWidth; ++x) {
+      row[x] = ((x ^ y) & 1) ? palette_in[255] : palette_in[254];
+    }
+  }
+
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.use_argb = 1;
+  pic.width = kWidth;
+  pic.height = kHeight;
+  pic.argb = argb.data();
+  pic.argb_stride = kWidth;
+
+  ASSERT_TRUE(
+      PaletteSort(kModifiedZeng, &pic, palette_in, kNumColors, palette_out));
+  // Output must be a permutation of the 256 unique palette entries.
+  bool seen[kNumColors] = {};
+  for (uint32_t i = 0; i < kNumColors; ++i) {
+    const uint32_t idx = palette_out[i] & 0xffu;
+    ASSERT_EQ(palette_out[i], palette_in[idx]);
+    EXPECT_FALSE(seen[idx]);
+    seen[idx] = true;
+  }
 }
 
 }  //  namespace

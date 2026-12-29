@@ -28,18 +28,17 @@ WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
 //------------------------------------------------------------------------------
 // VP8BitWriter
 
-WEBP_NODISCARD static int BitWriterResize(VP8BitWriter* const bw,
-                                          size_t extra_size) {
+WEBP_NODISCARD static WEBP_UBSAN_IGNORE_UNSIGNED_OVERFLOW int BitWriterResize(
+    VP8BitWriter* const bw, size_t extra_size) {
   uint8_t* new_buf;
   size_t new_size;
-  const uint64_t needed_size_64b = (uint64_t)bw->pos + extra_size;
-  const size_t needed_size = (size_t)needed_size_64b;
-  if (needed_size_64b != needed_size) {
+  const size_t needed_size = bw->pos + extra_size;
+  if (needed_size < bw->pos) {  // overflow check
     bw->error = 1;
     return 0;
   }
   if (needed_size <= bw->max_pos) return 1;
-  // If the following line wraps over 32bit, the test just after will catch it.
+  // If the following line wraps, the test just after will catch it.
   new_size = 2 * bw->max_pos;
   if (new_size < needed_size) new_size = needed_size;
   if (new_size < 1024) new_size = 1024;
@@ -205,23 +204,31 @@ void VP8BitWriterWipeOut(VP8BitWriter* const bw) {
 #define MIN_EXTRA_SIZE (32768ULL)
 
 // Returns 1 on success.
-WEBP_NODISCARD static int VP8LBitWriterResize(VP8LBitWriter* const bw,
-                                              size_t extra_size) {
+WEBP_NODISCARD static WEBP_UBSAN_IGNORE_UNSIGNED_OVERFLOW int
+VP8LBitWriterResize(VP8LBitWriter* const bw, size_t extra_size) {
   uint8_t* WEBP_BIDI_INDEXABLE allocated_buf;
   size_t allocated_size;
   const size_t max_bytes = bw->end - bw->buf;
   const size_t current_size = bw->cur - bw->buf;
-  const uint64_t size_required_64b = (uint64_t)current_size + extra_size;
-  const size_t size_required = (size_t)size_required_64b;
-  if (size_required != size_required_64b) {
+  const size_t size_required = current_size + extra_size;
+
+  if (size_required < current_size) {  // overflow check
     bw->error = 1;
     return 0;
   }
   if (max_bytes > 0 && size_required <= max_bytes) return 1;
-  allocated_size = (3 * max_bytes) >> 1;
-  if (allocated_size < size_required) allocated_size = size_required;
-  // make allocated size multiple of 1k
-  allocated_size = (((allocated_size >> 10) + 1) << 10);
+
+  // Try to grow, fall back to size_required upon overflow
+  allocated_size = max_bytes + (max_bytes >> 1);
+  if (allocated_size < max_bytes || allocated_size < size_required) {
+    allocated_size = size_required;
+  }
+
+  // Round up to the next multiple of 1024, clamp if it overflows
+  allocated_size = (allocated_size <= WEBP_SIZE_MAX - 1024)
+                       ? (((allocated_size >> 10) + 1) << 10)
+                       : WEBP_SIZE_MAX;
+
   allocated_buf = (uint8_t*)WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
       void*, WebPSafeMalloc(1ULL, allocated_size), allocated_size);
   if (allocated_buf == NULL) {
@@ -249,7 +256,9 @@ int VP8LBitWriterClone(const VP8LBitWriter* const src,
   assert(src->cur >= src->buf && src->cur <= src->end);
   dst->cur = dst->buf;
   if (!VP8LBitWriterResize(dst, current_size)) return 0;
-  WEBP_UNSAFE_MEMCPY(dst->buf, src->buf, current_size);
+  if (current_size > 0) {
+    WEBP_UNSAFE_MEMCPY(dst->buf, src->buf, current_size);
+  }
   dst->bits = src->bits;
   dst->used = src->used;
   dst->error = src->error;
@@ -294,10 +303,12 @@ void VP8LPutBitsFlushBits(VP8LBitWriter* const bw, int* used,
   // If needed, make some room by flushing some bits out.
   if (bw->end - bw->cur < VP8L_WRITER_BYTES) {
     const uint64_t extra_size = (bw->end - bw->buf) + MIN_EXTRA_SIZE;
-    if (!CheckSizeOverflow(extra_size) ||
+    if (bw->error || !CheckSizeOverflow(extra_size) ||
         !VP8LBitWriterResize(bw, (size_t)extra_size)) {
       bw->cur = bw->buf;
       bw->error = 1;
+      *bits = 0;
+      *used = 0;
       return;
     }
   }
@@ -340,7 +351,7 @@ void VP8LPutBitsInternal(VP8LBitWriter* const bw, uint32_t bits, int n_bits) {
 
 uint8_t* VP8LBitWriterFinish(VP8LBitWriter* const bw) {
   // flush leftover bits
-  if (VP8LBitWriterResize(bw, (bw->used + 7) >> 3)) {
+  if (!bw->error && VP8LBitWriterResize(bw, (bw->used + 7) >> 3)) {
     while (bw->used > 0) {
       *bw->cur++ = (uint8_t)bw->bits;
       bw->bits >>= 8;

@@ -20,6 +20,10 @@
 
 WEBP_ASSUME_UNSAFE_INDEXABLE_ABI
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct WebPPicture;
 
 // The different ways a palette can be sorted.
@@ -72,5 +76,9 @@ WEBP_NODISCARD int PaletteSort(
     PaletteSorting method, const struct WebPPicture* const pic,
     const uint32_t* const WEBP_COUNTED_BY(num_colors) palette_sorted,
     uint32_t num_colors, uint32_t* const WEBP_COUNTED_BY(num_colors) palette);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif  // WEBP_UTILS_PALETTE_H_

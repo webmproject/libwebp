@@ -255,8 +255,10 @@ void WebPCopyPlane(const uint8_t* src, int src_stride, uint8_t* dst,
   assert(src != NULL && dst != NULL);
   assert(CheckStride(src_stride, 1, width) &&
          CheckStride(dst_stride, 1, width));
-  for (; height > 0; --height) {
+  if (height <= 0) return;
+  for (;;) {
     WEBP_UNSAFE_MEMCPY(dst, src, width);
+    if (--height == 0) break;
     src += src_stride;
     dst += dst_stride;
   }

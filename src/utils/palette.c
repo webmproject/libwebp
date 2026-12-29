@@ -534,12 +534,12 @@ WEBP_NODISCARD static int PaletteSortModifiedZeng(
     while (num_sums > 0) {
       const uint8_t best_index = best_sum->index;
       // Compute delta to know if we need to prepend or append the best index.
-      int32_t delta = 0;
+      int64_t delta = 0;
       const int32_t n = num_colors - num_sums;
       for (ind = first, j = 0; j < n; ++j) {
         const uint16_t l_j = remapping[(ind + j) % num_colors];
-        delta += (n - 1 - 2 * j) *
-                 (int32_t)cooccurrence[best_index * num_colors + l_j];
+        delta += (int64_t)(n - 1 - 2 * j) *
+                 cooccurrence[best_index * num_colors + l_j];
       }
       if (delta > 0) {
         first = (first == 0) ? num_colors - 1 : first - 1;
