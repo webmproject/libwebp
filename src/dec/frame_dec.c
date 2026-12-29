@@ -763,7 +763,11 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   }
 
   mem = (uint8_t*)dec->mem;
-  dec->intra_t = mem;
+  // 'mem' is an unsafe cursor into dec->mem; intra_pred_mode_size bytes are
+  // counted in 'needed' above.
+  dec->intra_t_size = intra_pred_mode_size;
+  dec->intra_t =
+      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, mem, intra_pred_mode_size);
   mem += intra_pred_mode_size;
 
   dec->yuv_t = (VP8TopSamples*)mem;
@@ -843,7 +847,7 @@ WEBP_NODISCARD static int AllocateMemory(VP8Decoder* const dec,
   VP8InitScanline(dec);  // initialize left too.
 
   // initialize top
-  WEBP_UNSAFE_MEMSET(dec->intra_t, B_DC_PRED, intra_pred_mode_size);
+  memset(dec->intra_t, B_DC_PRED, intra_pred_mode_size);
 
   return 1;
 }

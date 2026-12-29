@@ -236,8 +236,10 @@ struct VP8Decoder {
   uint8_t skip_p;
 
   // Boundary data cache and persistent buffers.
-  uint8_t* intra_t;    // top intra modes values: 4 * mb_w
-  uint8_t intra_l[4];  // left intra modes values
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(
+      intra_t_size) intra_t;  // top intra modes: 4 * mb_w
+  size_t intra_t_size;        // allocated bytes in intra_t
+  uint8_t intra_l[4];         // left intra modes values
 
   VP8TopSamples* yuv_t;  // top y/u/v samples
 

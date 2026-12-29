@@ -252,13 +252,13 @@ static const uint8_t kBModesProba[NUM_BMODES][NUM_BMODES][NUM_BMODES - 1] = {
      {112, 19, 12, 61, 195, 128, 48, 4, 24}}};
 
 void VP8ResetProba(VP8Proba* const proba) {
-  WEBP_UNSAFE_MEMSET(proba->segments, 255u, sizeof(proba->segments));
+  memset(proba->segments, 255u, sizeof(proba->segments));
   // proba->bands[][] is initialized later
 }
 
 static void ParseIntraMode(VP8BitReader* const br, VP8Decoder* const dec,
                            int mb_x) {
-  uint8_t* const top = dec->intra_t + 4 * mb_x;
+  uint8_t* WEBP_BIDI_INDEXABLE const top = dec->intra_t + 4 * mb_x;
   uint8_t* const left = dec->intra_l;
   VP8MBData* const block = dec->mb_data + mb_x;
 
@@ -283,10 +283,10 @@ static void ParseIntraMode(VP8BitReader* const br, VP8Decoder* const dec,
             ? (VP8GetBit(br, 128, "pred-modes") ? TM_PRED : H_PRED)
             : (VP8GetBit(br, 163, "pred-modes") ? V_PRED : DC_PRED);
     block->imodes[0] = ymode;
-    WEBP_UNSAFE_MEMSET(top, ymode, 4 * sizeof(*top));
+    memset(top, ymode, 4 * sizeof(*top));
     WEBP_UNSAFE_MEMSET(left, ymode, 4 * sizeof(*left));
   } else {
-    uint8_t* modes = block->imodes;
+    uint8_t* WEBP_BIDI_INDEXABLE modes = block->imodes;
     int y;
     for (y = 0; y < 4; ++y) {
       int ymode = left[y];
@@ -321,7 +321,7 @@ static void ParseIntraMode(VP8BitReader* const br, VP8Decoder* const dec,
 #endif  // USE_GENERIC_TREE
         top[x] = ymode;
       }
-      WEBP_UNSAFE_MEMCPY(modes, top, 4 * sizeof(*top));
+      memcpy(modes, top, 4 * sizeof(*top));
       modes += 4;
       left[y] = ymode;
     }

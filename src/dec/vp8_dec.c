@@ -667,7 +667,7 @@ void VP8InitScanline(VP8Decoder* const dec) {
   VP8MB* const left = dec->mb_info - 1;
   left->nz = 0;
   left->nz_dc = 0;
-  WEBP_UNSAFE_MEMSET(dec->intra_l, B_DC_PRED, sizeof(dec->intra_l));
+  memset(dec->intra_l, B_DC_PRED, sizeof(dec->intra_l));
   dec->mb_x = 0;
 }
 
