@@ -309,12 +309,11 @@ static VP8StatusCode ParseHeadersInternal(
   const int have_all_data = (headers != NULL) ? headers->have_all_data : 0;
 
   VP8StatusCode status;
-  WebPHeaderStructure hdrs;
+  WebPHeaderStructure hdrs = {0};
 
   if (data == NULL || data_size < RIFF_HEADER_SIZE) {
     return VP8_STATUS_NOT_ENOUGH_DATA;
   }
-  WEBP_UNSAFE_MEMSET(&hdrs, 0, sizeof(hdrs));
   hdrs.data = data;
   hdrs.data_size = data_size;
 
@@ -440,13 +439,8 @@ VP8StatusCode WebPParseHeaders(WebPHeaderStructure* const headers) {
   int has_animation = 0;
   assert(headers != NULL);
   // fill out headers, ignore width/height/has_alpha.
-  {
-    const uint8_t* WEBP_BIDI_INDEXABLE const bounded_data =
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, headers->data,
-                                         headers->data_size);
-    status = ParseHeadersInternal(bounded_data, headers->data_size, NULL, NULL,
-                                  NULL, &has_animation, NULL, headers);
-  }
+  status = ParseHeadersInternal(headers->data, headers->data_size, NULL, NULL,
+                                NULL, &has_animation, NULL, headers);
   if (status == VP8_STATUS_OK || status == VP8_STATUS_NOT_ENOUGH_DATA) {
     // The WebPDemux API + libwebp can be used to decode individual
     // uncomposited frames or the WebPAnimDecoder can be used to fully
@@ -463,7 +457,8 @@ VP8StatusCode WebPParseHeaders(WebPHeaderStructure* const headers) {
 
 void WebPResetDecParams(WebPDecParams* const params) {
   if (params != NULL) {
-    WEBP_UNSAFE_MEMSET(params, 0, sizeof(*params));
+    const WebPDecParams empty = {0};
+    *params = empty;
   }
 }
 
@@ -733,8 +728,9 @@ uint8_t* WebPDecodeYUV(const uint8_t* WEBP_COUNTED_BY(data_size) data,
 }
 
 static void DefaultFeatures(WebPBitstreamFeatures* const features) {
+  const WebPBitstreamFeatures empty = {0};
   assert(features != NULL);
-  WEBP_UNSAFE_MEMSET(features, 0, sizeof(*features));
+  *features = empty;
 }
 
 static VP8StatusCode GetFeatures(const uint8_t* WEBP_COUNTED_BY(data_size)
@@ -777,13 +773,14 @@ int WebPGetInfo(const uint8_t* WEBP_COUNTED_BY(data_size) data,
 // Advance decoding API
 
 int WebPInitDecoderConfigInternal(WebPDecoderConfig* config, int version) {
+  const WebPDecoderConfig empty = {0};
   if (WEBP_ABI_IS_INCOMPATIBLE(version, WEBP_DECODER_ABI_VERSION)) {
     return 0;  // version mismatch
   }
   if (config == NULL) {
     return 0;
   }
-  WEBP_UNSAFE_MEMSET(config, 0, sizeof(*config));
+  *config = empty;
   DefaultFeatures(&config->input);
   if (!WebPInitDecBuffer(&config->output)) {
     return 0;
