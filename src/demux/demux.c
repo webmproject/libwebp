@@ -129,7 +129,8 @@ WEBP_NODISCARD static int InitMemBuffer(MemBuffer* const mem,
                                         const uint8_t* WEBP_COUNTED_BY(size)
                                             data,
                                         size_t size) {
-  WEBP_UNSAFE_MEMSET(mem, 0, sizeof(*mem));
+  const MemBuffer empty = {0};
+  *mem = empty;
   return RemapMemBuffer(mem, data, size);
 }
 
@@ -973,9 +974,10 @@ WEBP_NODISCARD static int SetFrame(int frame_num, WebPIterator* const iter) {
 }
 
 int WebPDemuxGetFrame(const WebPDemuxer* dmux, int frame, WebPIterator* iter) {
+  const WebPIterator empty = {0};
   if (iter == NULL) return 0;
 
-  WEBP_UNSAFE_MEMSET(iter, 0, sizeof(*iter));
+  *iter = empty;
   iter->private_ = (void*)dmux;
   return SetFrame(frame, iter);
 }
@@ -1044,34 +1046,41 @@ WEBP_NODISCARD static int SetChunk(const char fourcc[4], int chunk_num,
 
 int WebPDemuxGetChunk(const WebPDemuxer* dmux, const char fourcc[4],
                       int chunk_num, WebPChunkIterator* iter) {
+  const WebPChunkIterator empty = {0};
   if (iter == NULL) return 0;
 
-  WEBP_UNSAFE_MEMSET(iter, 0, sizeof(*iter));
+  *iter = empty;
   iter->private_ = (void*)dmux;
+  return SetChunk(fourcc, chunk_num, iter);
+}
+
+// Moves 'iter' to the 'chunk_num'-th chunk sharing the current chunk's fourcc.
+// The fourcc is read through the demuxer's buffer to retain its bounds.
+WEBP_NODISCARD static int SetSiblingChunk(int chunk_num,
+                                          WebPChunkIterator* const iter) {
+  const WebPDemuxer* const dmux = (WebPDemuxer*)iter->private_;
+  char fourcc[TAG_SIZE];
+
+  if (dmux == NULL) return 0;
+  {
+    const uint8_t* WEBP_INDEXABLE const mem_buf = dmux->mem.buf;
+    const size_t payload_offset = (size_t)(iter->chunk.bytes - mem_buf);
+    const size_t header_offset = payload_offset - CHUNK_HEADER_SIZE;
+    memcpy(fourcc, mem_buf + header_offset, TAG_SIZE);
+  }
   return SetChunk(fourcc, chunk_num, iter);
 }
 
 int WebPDemuxNextChunk(WebPChunkIterator* iter) {
   if (iter != NULL && iter->chunk.bytes != NULL) {
-    // Pass forge inline: assigning to const char* under
-    // WEBP_ASSUME_UNSAFE_INDEXABLE_ABI drops bidi bounds back to
-    // __unsafe_indexable and fails SetChunk(const char fourcc[4]).
-    return SetChunk(
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-            const char*, (const char*)iter->chunk.bytes - CHUNK_HEADER_SIZE,
-            TAG_SIZE),
-        iter->chunk_num + 1, iter);
+    return SetSiblingChunk(iter->chunk_num + 1, iter);
   }
   return 0;
 }
 
 int WebPDemuxPrevChunk(WebPChunkIterator* iter) {
   if (iter != NULL && iter->chunk.bytes != NULL && iter->chunk_num > 1) {
-    return SetChunk(
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-            const char*, (const char*)iter->chunk.bytes - CHUNK_HEADER_SIZE,
-            TAG_SIZE),
-        iter->chunk_num - 1, iter);
+    return SetSiblingChunk(iter->chunk_num - 1, iter);
   }
   return 0;
 }
