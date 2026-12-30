@@ -242,6 +242,42 @@ void MakeTruncatedLosslessVP8L(int width, int height, size_t cut_bytes,
   WebPFree(raw);
 }
 
+// The container specification says that readers must ignore the two reserved
+// bits of the ALPH header.
+TEST(WebPDec, ReservedAlphaHeaderBitsAreIgnored) {
+  constexpr int kWidth = 16, kHeight = 16;
+  std::vector<uint8_t> rgba(kWidth * kHeight * 4, 128);
+  for (int i = 0; i < kWidth * kHeight; ++i) rgba[4 * i + 3] = i;
+
+  uint8_t* encoded = nullptr;
+  const size_t size = WebPEncodeRGBA(rgba.data(), kWidth, kHeight, kWidth * 4,
+                                     /*quality_factor=*/75.f, &encoded);
+  ASSERT_GT(size, 0u);
+  std::vector<uint8_t> webp(encoded, encoded + size);
+  WebPFree(encoded);
+
+  const std::string kTag = "ALPH";
+  const auto alph =
+      std::search(webp.begin(), webp.end(), kTag.begin(), kTag.end());
+  ASSERT_GT(webp.end() - alph, 8);
+  uint8_t& header = alph[8];
+  ASSERT_EQ(header >> 6, 0);
+
+  std::vector<uint8_t> expected(rgba.size()), actual(rgba.size());
+  ASSERT_NE(WebPDecodeRGBAInto(webp.data(), webp.size(), expected.data(),
+                               expected.size(), kWidth * 4),
+            nullptr);
+  for (int reserved = 1; reserved <= 3; ++reserved) {
+    header = (header & 0x3f) | (reserved << 6);
+    std::fill(actual.begin(), actual.end(), 0);
+    ASSERT_NE(WebPDecodeRGBAInto(webp.data(), webp.size(), actual.data(),
+                                 actual.size(), kWidth * 4),
+              nullptr)
+        << "reserved bits: " << reserved;
+    EXPECT_EQ(actual, expected);
+  }
+}
+
 TEST(WebPDec, DecodeIntoRestoresExternalFlipBufferOnFailure) {
   // 16x4 truncated lossy VP8 passes VP8GetHeaders() and WebPAllocateDecBuffer()
   // (which flips the external buffer), then fails inside VP8Decode().

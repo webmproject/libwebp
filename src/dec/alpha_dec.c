@@ -60,7 +60,6 @@ WEBP_NODISCARD static VP8StatusCode ALPHInit(
     size_t data_size, const VP8Io* const src_io,
     uint8_t* WEBP_BIDI_INDEXABLE output) {
   VP8StatusCode status;
-  int rsrv;
   VP8Io* const io = &dec->io;
 
   assert(data != NULL && output != NULL && src_io != NULL);
@@ -75,14 +74,15 @@ WEBP_NODISCARD static VP8StatusCode ALPHInit(
     return VP8_STATUS_BITSTREAM_ERROR;
   }
 
+  // The two most significant bits of data[0] are reserved. Readers must
+  // ignore them.
   dec->method = (data[0] >> 0) & 0x03;
   dec->filter = (WEBP_FILTER_TYPE)((data[0] >> 2) & 0x03);
   dec->pre_processing = (data[0] >> 4) & 0x03;
-  rsrv = (data[0] >> 6) & 0x03;
   if (dec->method < ALPHA_NO_COMPRESSION ||
       dec->method > ALPHA_LOSSLESS_COMPRESSION ||
       dec->filter >= WEBP_FILTER_LAST ||
-      dec->pre_processing > ALPHA_PREPROCESSED_LEVELS || rsrv != 0) {
+      dec->pre_processing > ALPHA_PREPROCESSED_LEVELS) {
     return VP8_STATUS_BITSTREAM_ERROR;
   }
 

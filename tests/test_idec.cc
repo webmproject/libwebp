@@ -685,7 +685,7 @@ TEST(IDecTest, IncrementalCorruptAlphaPropagatesStatus) {
   std::vector<uint8_t> corrupted(encoded, encoded + encoded_size);
   WebPFree(encoded);
 
-  // Locate the ALPH chunk payload and set reserved header bits (0xc0).
+  // Locate the ALPH chunk payload and set an invalid compression method (3).
   size_t pos = 12;
   bool found_alph = false;
   while (pos + 8 <= corrupted.size()) {
@@ -695,7 +695,7 @@ TEST(IDecTest, IncrementalCorruptAlphaPropagatesStatus) {
                                 (uint32_t{corrupted[pos + 7]} << 24);
     if (std::memcmp(&corrupted[pos], "ALPH", 4) == 0 &&
         pos + 8 < corrupted.size()) {
-      corrupted[pos + 8] |= 0xc0;
+      corrupted[pos + 8] |= 0x03;
       found_alph = true;
       break;
     }
