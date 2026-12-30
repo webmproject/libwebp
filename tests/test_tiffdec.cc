@@ -190,4 +190,27 @@ TEST(TIFFDec, AssociatedAlphaUnmultiply) {
   WebPPictureFree(&picture);
 }
 
+TEST(TIFFDec, UnassociatedAlphaKeepsColors) {
+  if (!HasTiffSupport()) GTEST_SKIP() << "TIFF support disabled.";
+
+  // EXTRASAMPLE_UNASSALPHA = 2: the colors are not premultiplied and must come
+  // out unchanged.
+  const std::vector<uint8_t> rgba_2x1 = {200, 100, 50, 128, 255, 7, 90, 3};
+  const std::vector<uint8_t> tiff = BuildSyntheticTiff(
+      2, 1, /*has_alpha=*/true, /*extra_sample=*/2, rgba_2x1, "", "");
+
+  WebPPicture picture;
+  ASSERT_TRUE(WebPPictureInit(&picture));
+  picture.use_argb = 1;
+  WebPImageReader const reader = WebPGetImageReader(WEBP_TIFF_FORMAT);
+  ASSERT_NE(reader, nullptr);
+  ASSERT_TRUE(reader(tiff.data(), tiff.size(), &picture, /*keep_alpha=*/1,
+                     /*metadata=*/nullptr));
+  ASSERT_EQ(picture.width, 2);
+  ASSERT_EQ(picture.height, 1);
+  EXPECT_EQ(picture.argb[0], (128u << 24) | (200u << 16) | (100u << 8) | 50u);
+  EXPECT_EQ(picture.argb[1], (3u << 24) | (255u << 16) | (7u << 8) | 90u);
+  WebPPictureFree(&picture);
+}
+
 }  // namespace

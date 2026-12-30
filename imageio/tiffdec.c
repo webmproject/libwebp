@@ -163,6 +163,36 @@ static void MultARGBRow(uint8_t* ptr, int width) {
   }
 }
 
+static int ReadTIFFRGBAImage(TIFF* const tif, uint32_t width, uint32_t height,
+                             uint32_t* const raster, uint16_t extra_sample) {
+  TIFFRGBAImage img;
+  char emsg[1024] = "";
+  int ok = 0;
+
+  if (extra_sample == EXTRASAMPLE_UNASSALPHA) {
+    // TIFFRGBAImageBegin() picks a premultiplying put routine for unassociated
+    // alpha. Temporarily declare it as associated so the original RGB values
+    // are kept, then restore the tag before decoding so codecs like LERC still
+    // see the original ExtraSamples value.
+    const uint16_t assoc_alpha = EXTRASAMPLE_ASSOCALPHA;
+    if (!TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, &assoc_alpha)) return 0;
+  }
+  if (TIFFRGBAImageBegin(&img, tif, 1, emsg)) {
+    if (extra_sample != EXTRASAMPLE_UNASSALPHA ||
+        TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, &extra_sample)) {
+      img.req_orientation = ORIENTATION_TOPLEFT;
+      ok = TIFFRGBAImageGet(&img, raster, width, height);
+    }
+    TIFFRGBAImageEnd(&img);
+  } else {
+    if (extra_sample == EXTRASAMPLE_UNASSALPHA) {
+      TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, &extra_sample);
+    }
+    fprintf(stderr, "Error! TIFFRGBAImage: %s\n", emsg);
+  }
+  return ok;
+}
+
 static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
                             WebPPicture* const pic, int keep_alpha,
                             Metadata* const metadata, int* const width_out,
@@ -174,6 +204,7 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
   uint16_t samples_per_px = 0;
   uint16_t extra_samples = 0;
   uint16_t* extra_samples_ptr = NULL;
+  uint16_t extra_sample = 0;
   uint32_t* raster;
   int64_t alloc_size;
   int ok = 0;
@@ -268,6 +299,9 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
     fprintf(stderr, "Error! Cannot retrieve TIFF ExtraSamples info.\n");
     goto End;
   }
+  if (extra_samples == 1 && extra_samples_ptr != NULL) {
+    extra_sample = extra_samples_ptr[0];
+  }
 
   // _Tiffmalloc uses a signed type for size.
   alloc_size = (int64_t)(stride * image_height);
@@ -275,8 +309,8 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
 
   raster = (uint32_t*)_TIFFmalloc((tsize_t)alloc_size);
   if (raster != NULL) {
-    if (TIFFReadRGBAImageOriented(tif, image_width, image_height, raster,
-                                  ORIENTATION_TOPLEFT, 1)) {
+    if (ReadTIFFRGBAImage(tif, image_width, image_height, raster,
+                          extra_sample)) {
       pic->width = image_width;
       pic->height = image_height;
       // TIFF data is ABGR
@@ -284,8 +318,7 @@ static int ReadTIFFInternal(const uint8_t* const data, size_t data_size,
       TIFFSwabArrayOfLong(raster, (tsize_t)image_width * image_height);
 #endif
       // if we have an alpha channel, we must un-multiply from rgbA to RGBA
-      if (extra_samples == 1 && extra_samples_ptr != NULL &&
-          extra_samples_ptr[0] == EXTRASAMPLE_ASSOCALPHA) {
+      if (extra_sample == EXTRASAMPLE_ASSOCALPHA) {
         uint32_t y;
         uint8_t* tmp = (uint8_t*)raster;
         for (y = 0; y < image_height; ++y) {
