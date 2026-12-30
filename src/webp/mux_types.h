@@ -67,7 +67,8 @@ struct WebPData {
 // Initializes the contents of the 'webp_data' object with default values.
 static WEBP_INLINE void WebPDataInit(WebPData* webp_data) {
   if (webp_data != NULL) {
-    WEBP_UNSAFE_MEMSET(webp_data, 0, sizeof(*webp_data));
+    webp_data->bytes = NULL;
+    webp_data->size = 0;
   }
 }
 
