@@ -14,7 +14,6 @@
 #include "src/utils/thread_utils.h"
 
 #include <assert.h>
-#include <string.h>  // for memset()
 
 #include "src/utils/bounds_safety.h"
 #include "src/utils/utils.h"
@@ -202,7 +201,8 @@ static void ChangeState(WebPWorker* const worker, WebPWorkerStatus new_status) {
 //------------------------------------------------------------------------------
 
 static void Init(WebPWorker* const worker) {
-  WEBP_UNSAFE_MEMSET(worker, 0, sizeof(*worker));
+  const WebPWorker empty = {0};
+  *worker = empty;
   worker->status = NOT_OK;
 }
 
