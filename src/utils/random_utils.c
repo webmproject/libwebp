@@ -36,7 +36,7 @@ static const uint32_t kRandomTable[VP8_RANDOM_TABLE_SIZE] = {
     0x27e5ed3c};
 
 void VP8InitRandom(VP8Random* const rg, float dithering) {
-  WEBP_UNSAFE_MEMCPY(rg->tab, kRandomTable, sizeof(rg->tab));
+  memcpy(rg->tab, kRandomTable, sizeof(rg->tab));
   rg->index1 = 0;
   rg->index2 = 31;
   rg->amp = (dithering < 0.0) ? 0
