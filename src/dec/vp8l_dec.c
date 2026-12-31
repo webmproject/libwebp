@@ -1041,7 +1041,7 @@ static void ApplyInverseTransforms(VP8LDecoder* const dec, int start_row,
   const int cache_pixs = dec->width * num_rows;
   const int end_row = start_row + num_rows;
   const uint32_t* rows_in = rows;
-  uint32_t* const rows_out = dec->argb_cache;
+  uint32_t* WEBP_BIDI_INDEXABLE const rows_out = dec->argb_cache;
 
   // Inverse transforms.
   while (n-- > 0) {
@@ -1050,8 +1050,11 @@ static void ApplyInverseTransforms(VP8LDecoder* const dec, int start_row,
     rows_in = rows_out;
   }
   if (rows_in != rows_out) {
+    const size_t copy_bytes = (size_t)cache_pixs * sizeof(*rows_out);
+    const uint32_t* WEBP_BIDI_INDEXABLE const bounded_in =
+        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint32_t*, rows_in, copy_bytes);
     // No transform called, hence just copy.
-    WEBP_UNSAFE_MEMCPY(rows_out, rows_in, cache_pixs * sizeof(*rows_out));
+    memcpy(rows_out, bounded_in, copy_bytes);
   }
 }
 
@@ -1957,7 +1960,9 @@ static void ClearInternalBuffers(VP8LDecoder* const dec) {
   WebPSafeFree(dec->pixels);
   dec->pixels = NULL;
   dec->argb_cache = NULL;
+  dec->argb_cache_size = 0;
   dec->accumulated_rgb_pixels = NULL;
+  dec->accumulated_rgb_pixels_size = 0;
   dec->num_window_rows = 0;
   dec->window_start_row = 0;
 }
@@ -2101,13 +2106,16 @@ WEBP_NODISCARD static int AllocateInternalBuffers32b(VP8LDecoder* const dec,
   const uint64_t cache_top_pixels = final_width;
   // Scratch buffer for temporary BGRA storage. Not needed for paletted alpha.
   const uint64_t cache_pixels = (uint64_t)final_width * NUM_ARGB_CACHE_ROWS;
-  // Scratch buffer to accumulate RGBA values (hence 4*)for YUV conversion.
+  // Scratch buffer to accumulate RGBA values (hence 4*) for YUV conversion.
   uint64_t accumulated_rgb_pixels = 0;
+  size_t accumulated_rgb_count = 0;
   uint64_t total_num_pixels;
   if (dec->output != NULL && !WebPIsRGBMode(dec->output->colorspace)) {
     const int uv_width = (dec->io->crop_right - dec->io->crop_left + 1) >> 1;
-    accumulated_rgb_pixels =
-        4 * uv_width * sizeof(*dec->accumulated_rgb_pixels) / sizeof(uint32_t);
+    accumulated_rgb_count = (size_t)4 * (size_t)uv_width;
+    accumulated_rgb_pixels = accumulated_rgb_count *
+                             sizeof(*dec->accumulated_rgb_pixels) /
+                             sizeof(uint32_t);
   }
   total_num_pixels =
       num_pixels + cache_top_pixels + cache_pixels + accumulated_rgb_pixels;
@@ -2119,12 +2127,19 @@ WEBP_NODISCARD static int AllocateInternalBuffers32b(VP8LDecoder* const dec,
   }
   dec->num_window_rows = num_window_rows;
   dec->window_start_row = 0;
-  dec->argb_cache = dec->pixels + num_pixels + cache_top_pixels;
+  dec->argb_cache = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
+      uint32_t*, dec->pixels + num_pixels + cache_top_pixels,
+      (size_t)cache_pixels * sizeof(*dec->argb_cache));
+  dec->argb_cache_size = (size_t)cache_pixels;
   dec->accumulated_rgb_pixels =
-      accumulated_rgb_pixels == 0
+      accumulated_rgb_count == 0
           ? NULL
-          : (uint16_t*)(dec->pixels + num_pixels + cache_top_pixels +
-                        cache_pixels);
+          : WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
+                uint16_t*,
+                (uint16_t*)(dec->pixels + num_pixels + cache_top_pixels +
+                            cache_pixels),
+                accumulated_rgb_count * sizeof(*dec->accumulated_rgb_pixels));
+  dec->accumulated_rgb_pixels_size = accumulated_rgb_count;
 
   return 1;
 }

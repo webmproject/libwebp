@@ -68,11 +68,15 @@ struct VP8LDecoder {
 
   const WebPDecBuffer* output;  // shortcut to io->opaque->output
 
-  uint32_t* pixels;      // Internal data: either uint8_t* for alpha
-                         // or uint32_t* for BGRA.
-  uint32_t* argb_cache;  // Scratch buffer for temporary BGRA storage.
-  uint16_t* accumulated_rgb_pixels;  // Scratch buffer for accumulated RGB for
-                                     // YUV conversion.
+  uint32_t* pixels;  // Internal data: either uint8_t* for alpha
+                     // or uint32_t* for BGRA.
+  // Scratch buffer for temporary BGRA storage.
+  uint32_t* WEBP_COUNTED_BY_OR_NULL(argb_cache_size) argb_cache;
+  size_t argb_cache_size;
+  // Scratch buffer for accumulated RGB for YUV conversion.
+  uint16_t* WEBP_COUNTED_BY_OR_NULL(accumulated_rgb_pixels_size)
+      accumulated_rgb_pixels;
+  size_t accumulated_rgb_pixels_size;
 
   VP8LBitReader br;
   int incremental;         // if true, incremental decoding is expected
