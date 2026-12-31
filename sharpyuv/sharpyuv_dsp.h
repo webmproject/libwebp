@@ -61,7 +61,11 @@ static WEBP_INLINE int SharpYuvConvertComponent(int r, int g, int b,
   const int64_t srounder = 1LL << (SHARPYUV_YUV_FIX + sfix - 1);
   const int64_t luma = (int64_t)coeffs[0] * r + (int64_t)coeffs[1] * g +
                        (int64_t)coeffs[2] * b + coeffs[3] + srounder;
-  return (int)(luma >> (SHARPYUV_YUV_FIX + sfix));
+  const int64_t v = luma >> (SHARPYUV_YUV_FIX + sfix);
+  // Saturate to the int16 range the SIMD paths produce, instead of an
+  // out-of-range int64_t -> int conversion for extreme coefficients.
+  // Callers clip to the output bit depth, so this loses nothing.
+  return (v < -32768) ? -32768 : (v > 32767) ? 32767 : (int)v;
 }
 
 extern uint64_t (*SharpYuvUpdateY)(const uint16_t* WEBP_RESTRICT src,

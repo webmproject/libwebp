@@ -89,11 +89,11 @@ WEBP_EXTERN int VP8EstimateQuality(const uint8_t* const data, size_t size);
 // r_ptr, g_ptr, b_ptr: pointers to the source r, g and b channels. Should point
 //     to uint8_t buffers if rgb_bit_depth is 8, or uint16_t buffers otherwise.
 // rgb_step: distance in bytes between two horizontally adjacent pixels on the
-//     r, g and b channels. If rgb_bit_depth is > 8, it should be a
-//     multiple of 2.
+//     r, g and b channels. Must not be zero. May be negative for flipped
+//     images.
 // rgb_stride: distance in bytes between two vertically adjacent pixels on the
-//     r, g, and b channels. If rgb_bit_depth is > 8, it should be a
-//     multiple of 2.
+//     r, g, and b channels. abs(rgb_stride) must be at least
+//     width * abs(rgb_step). May be negative for flipped images.
 // rgb_bit_depth: number of bits for each r/g/b value. Only a value of 8 is
 //     currently supported.
 // width, height: width and height of the image in pixels

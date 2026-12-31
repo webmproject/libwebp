@@ -163,6 +163,22 @@ static WEBP_INLINE int Shift(int v, int shift) {
   return (shift >= 0) ? (v << shift) : (v >> -shift);
 }
 
+static int SaturateInt(int64_t v) {
+  return (v < INT_MIN) ? INT_MIN : (v > INT_MAX) ? INT_MAX : (int)v;
+}
+
+// Returns v shifted by 'shift' (left if shift >= 0, right otherwise),
+// saturating to the int range instead of overflowing.
+static int ShiftSaturated(int v, int shift) {
+  return SaturateInt((shift >= 0) ? ((int64_t)v * (1LL << shift))
+                                  : (v >> -shift));
+}
+
+// (coeff * yuv_max + rgb_round) / rgb_max, saturated to int range.
+static int ScaleCoeff(int coeff, int yuv_max, int rgb_round, int rgb_max) {
+  return SaturateInt(((int64_t)coeff * yuv_max + rgb_round) / rgb_max);
+}
+
 static void ImportOneRow(const uint8_t* const r_ptr, const uint8_t* const g_ptr,
                          const uint8_t* const b_ptr, int rgb_step,
                          int rgb_bit_depth, int pic_width, int w,
@@ -671,18 +687,20 @@ int SharpYuvConvertWithOptions(const void* WEBP_SINGLE r_ptr,
   } else {
     int i;
     for (i = 0; i < 3; ++i) {
+      // int64_t intermediate + saturation: the matrix is caller-supplied,
+      // so coeff * yuv_max can overflow int for extreme coefficients.
       scaled_matrix.rgb_to_y[i] =
-          (yuv_matrix->rgb_to_y[i] * yuv_max + rgb_round) / rgb_max;
+          ScaleCoeff(yuv_matrix->rgb_to_y[i], yuv_max, rgb_round, rgb_max);
       scaled_matrix.rgb_to_u[i] =
-          (yuv_matrix->rgb_to_u[i] * yuv_max + rgb_round) / rgb_max;
+          ScaleCoeff(yuv_matrix->rgb_to_u[i], yuv_max, rgb_round, rgb_max);
       scaled_matrix.rgb_to_v[i] =
-          (yuv_matrix->rgb_to_v[i] * yuv_max + rgb_round) / rgb_max;
+          ScaleCoeff(yuv_matrix->rgb_to_v[i], yuv_max, rgb_round, rgb_max);
     }
   }
   // Also incorporate precision change scaling.
-  scaled_matrix.rgb_to_y[3] = Shift(yuv_matrix->rgb_to_y[3], sfix);
-  scaled_matrix.rgb_to_u[3] = Shift(yuv_matrix->rgb_to_u[3], sfix);
-  scaled_matrix.rgb_to_v[3] = Shift(yuv_matrix->rgb_to_v[3], sfix);
+  scaled_matrix.rgb_to_y[3] = ShiftSaturated(yuv_matrix->rgb_to_y[3], sfix);
+  scaled_matrix.rgb_to_u[3] = ShiftSaturated(yuv_matrix->rgb_to_u[3], sfix);
+  scaled_matrix.rgb_to_v[3] = ShiftSaturated(yuv_matrix->rgb_to_v[3], sfix);
 
   return DoSharpArgbToYuv(
       (const uint8_t*)r_ptr, (const uint8_t*)g_ptr, (const uint8_t*)b_ptr,

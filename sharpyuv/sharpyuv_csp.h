@@ -34,7 +34,11 @@ typedef struct {
   SharpYuvRange range;
 } SharpYuvColorSpace;
 
-// Fills in 'matrix' for the given YUVColorSpace.
+// Fills in 'matrix' for the given YUVColorSpace. 'bit_depth' is clamped to
+// 8..12. 'kr'/'kb' must be finite, in [0, 1) with kr + kb <= 1, and 'range'
+// must be a SharpYuvRange value; on invalid color space, range or weights
+// (including a NULL 'yuv_color_space') 'matrix' is set to all zeros. A NULL
+// 'matrix' is a no-op.
 SHARPYUV_EXTERN void SharpYuvComputeConversionMatrix(
     const SharpYuvColorSpace* yuv_color_space,
     SharpYuvConversionMatrix* matrix);

@@ -1117,5 +1117,64 @@ TEST(SharpYuvTest, HighContrast12BitParityAndNoWraparound) {
   SharpYuvInit(default_sharpyuv_cpu_info);
 }
 
+TEST(CreateSharpYuvConversionMatrix, InvalidInputYieldsZeroMatrix) {
+  SharpYuvConversionMatrix matrix;
+  const SharpYuvConversionMatrix zero = {};
+  auto expect_zero = [&]() {
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(matrix.rgb_to_y[i], zero.rgb_to_y[i]);
+      EXPECT_EQ(matrix.rgb_to_u[i], zero.rgb_to_u[i]);
+      EXPECT_EQ(matrix.rgb_to_v[i], zero.rgb_to_v[i]);
+    }
+  };
+  std::memset(&matrix, 0x5a, sizeof(matrix));
+  SharpYuvComputeConversionMatrix(nullptr, &matrix);
+  expect_zero();
+  // NULL matrix is a no-op (must not crash).
+  const SharpYuvColorSpace valid{0.2990f, 0.1140f, 8, kSharpYuvRangeLimited};
+  SharpYuvComputeConversionMatrix(&valid, nullptr);
+  for (const SharpYuvColorSpace bad :
+       {SharpYuvColorSpace{1.0f, 0.1140f, 8, kSharpYuvRangeLimited},
+        SharpYuvColorSpace{0.2990f, 1.0f, 8, kSharpYuvRangeLimited},
+        SharpYuvColorSpace{0.9f, 0.9f, 8, kSharpYuvRangeLimited},
+        SharpYuvColorSpace{-0.1f, 0.1140f, 8, kSharpYuvRangeLimited},
+        SharpYuvColorSpace{std::numeric_limits<float>::quiet_NaN(), 0.1140f, 8,
+                           kSharpYuvRangeLimited},
+        SharpYuvColorSpace{std::numeric_limits<float>::infinity(), 0.1140f, 8,
+                           kSharpYuvRangeLimited},
+        SharpYuvColorSpace{0.2990f, 0.1140f, 8,
+                           static_cast<SharpYuvRange>(42)}}) {
+    std::memset(&matrix, 0x5a, sizeof(matrix));
+    SharpYuvComputeConversionMatrix(&bad, &matrix);
+    expect_zero();
+  }
+  // A valid colorspace still produces the precomputed matrix.
+  SharpYuvComputeConversionMatrix(&valid, &matrix);
+  ExpectMatricesEqual(
+      matrix, *SharpYuvGetConversionMatrix(kSharpYuvMatrixRec601Limited));
+}
+
+TEST(SharpYuvConvert, ExtremeMatrixDoesNotOverflow) {
+  const int w = 16, h = 16;
+  std::vector<uint8_t> rgb(w * h * 3, 128);
+  std::vector<uint16_t> y16(w * h), u16((w / 2) * (h / 2)),
+      v16((w / 2) * (h / 2));
+  std::vector<uint8_t> y(w * h), u((w / 2) * (h / 2)), v((w / 2) * (h / 2));
+  const SharpYuvConversionMatrix matrix = {
+      {INT_MAX, INT_MAX, INT_MAX, INT_MAX},
+      {INT_MIN, INT_MIN, INT_MIN, INT_MIN},
+      {INT_MAX, INT_MIN, INT_MAX, INT_MIN}};
+  // rgb_bit_depth != yuv_bit_depth exercises the coefficient rescaling;
+  // equal depths exercise the offset shift and row conversion.
+  EXPECT_EQ(SharpYuvConvert(rgb.data(), rgb.data() + 1, rgb.data() + 2, 3,
+                            w * 3, 8, y16.data(), w * 2, u16.data(), w,
+                            v16.data(), w, 12, w, h, &matrix),
+            1);
+  EXPECT_EQ(SharpYuvConvert(rgb.data(), rgb.data() + 1, rgb.data() + 2, 3,
+                            w * 3, 8, y.data(), w, u.data(), w / 2, v.data(),
+                            w / 2, 8, w, h, &matrix),
+            1);
+}
+
 }  // namespace
 }  // namespace libsharpyuv

@@ -13,6 +13,7 @@
 
 //------------------------------------------------------------------------------
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -451,6 +452,100 @@ TEST(SharpYuvEstimate420Risk, NullAndInvalidOptions) {
   EXPECT_EQ(SharpYuvConvertWithOptions(rgb, rgb + 1, rgb + 2, 3, 6, 8, y, 2, u,
                                        1, v, 1, 8, 2, 2, &options),
             0);
+}
+
+TEST(SharpYuvEstimate420Risk, InvalidStepAndStride) {
+  const int w = 16, h = 16, stride = w * 3;
+  std::vector<uint8_t> rgb(stride * h, 128);
+  SharpYuvOptions options;
+  ASSERT_TRUE(SharpYuvOptionsInit(
+      SharpYuvGetConversionMatrix(kSharpYuvMatrixRec601Full), &options));
+  float score = -1.f;
+  // Same contract as SharpYuvConvertWithOptions: non-zero step and a
+  // stride covering a full row, for both entry points.
+  for (const auto estimate :
+       {SharpYuvEstimate420Risk, SharpYuvEstimate420RiskFull}) {
+    EXPECT_EQ(estimate(rgb.data(), rgb.data() + 1, rgb.data() + 2,
+                       /*rgb_step=*/0, stride, 8, w, h, &options, &score),
+              0);
+    EXPECT_EQ(
+        estimate(rgb.data(), rgb.data() + 1, rgb.data() + 2,
+                 /*rgb_step=*/3, /*rgb_stride=*/4, 8, w, h, &options, &score),
+        0);
+    EXPECT_EQ(estimate(rgb.data(), rgb.data() + 1, rgb.data() + 2,
+                       /*rgb_step=*/INT_MAX, stride, 8, w, h, &options, &score),
+              0);
+    EXPECT_EQ(estimate(rgb.data(), rgb.data() + 1, rgb.data() + 2,
+                       /*rgb_step=*/INT_MIN, stride, 8, w, h, &options, &score),
+              0);
+    // Valid calls, including a negative (flipped) step, still succeed.
+    EXPECT_EQ(estimate(rgb.data(), rgb.data() + 1, rgb.data() + 2,
+                       /*rgb_step=*/3, stride, 8, w, h, &options, &score),
+              1);
+    const uint8_t* const last_pixel = rgb.data() + (w - 1) * 3;
+    EXPECT_EQ(estimate(last_pixel, last_pixel + 1, last_pixel + 2,
+                       /*rgb_step=*/-3, stride, 8, w, h, &options, &score),
+              1);
+  }
+}
+
+TEST(SharpYuvEstimate420Risk, ExtremeMatrix) {
+  const int w = 16, h = 16, stride = w * 3;
+  std::vector<uint8_t> rgb(stride * h, 128);
+  // Caller-supplied coefficients at the int extremes must not overflow
+  // the fixed-point index computation (UBSan).
+  const SharpYuvConversionMatrix matrix = {
+      {INT_MAX, INT_MAX, INT_MAX, INT_MAX},
+      {INT_MIN, INT_MIN, INT_MIN, INT_MIN},
+      {INT_MAX, INT_MIN, INT_MAX, INT_MIN}};
+  SharpYuvOptions options;
+  ASSERT_TRUE(SharpYuvOptionsInit(&matrix, &options));
+  float score = -1.f;
+  EXPECT_EQ(
+      SharpYuvEstimate420RiskFull(rgb.data(), rgb.data() + 1, rgb.data() + 2, 3,
+                                  stride, 8, w, h, &options, &score),
+      1);
+  EXPECT_GE(score, 0.f);
+  EXPECT_LE(score, 100.f);
+}
+
+TEST(TestExtraAPI, ImportersLeavePictureUntouchedOnBadDimensions) {
+  uint8_t input[64] = {0};
+  uint32_t palette[4] = {0};
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.width = 0;
+  pic.height = 16;
+  pic.use_argb = 1;
+  pic.colorspace = WEBP_YUV420A;
+  EXPECT_EQ(WebPImportGray(input, &pic), 0);
+  EXPECT_EQ(pic.use_argb, 1);
+  EXPECT_EQ(pic.colorspace, WEBP_YUV420A);
+  EXPECT_EQ(WebPImportRGB565(input, &pic), 0);
+  EXPECT_EQ(pic.colorspace, WEBP_YUV420A);
+  EXPECT_EQ(WebPImportRGB4444(input, &pic), 0);
+  EXPECT_EQ(pic.colorspace, WEBP_YUV420A);
+  EXPECT_EQ(WebPImportColorMappedARGB(input, 16, palette, 4, &pic), 0);
+  EXPECT_EQ(pic.colorspace, WEBP_YUV420A);
+  WebPPictureFree(&pic);
+}
+
+TEST(TestExtraAPI, UnmultiplyRejectsBadStride) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  pic.width = 16;
+  pic.height = 16;
+  pic.use_argb = 1;
+  ASSERT_TRUE(WebPPictureAlloc(&pic));
+  std::memset(
+      pic.argb, 0x80,
+      static_cast<size_t>(pic.argb_stride) * pic.height * sizeof(*pic.argb));
+  EXPECT_EQ(WebPUnmultiplyARGB(&pic), 1);
+  pic.argb_stride = 1;  // rows would overlap / walk out of the buffer
+  EXPECT_EQ(WebPUnmultiplyARGB(&pic), 0);
+  pic.argb_stride = 0;
+  EXPECT_EQ(WebPUnmultiplyARGB(&pic), 0);
+  WebPPictureFree(&pic);
 }
 
 }  // namespace

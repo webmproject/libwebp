@@ -11,32 +11,65 @@
 
 #include "sharpyuv/sharpyuv_csp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "sharpyuv/sharpyuv.h"
 
-static int ToFixed16(float f) { return (int)floor(f * (1 << 16) + 0.5f); }
+static int ToFixed16(float f) {
+  const double v = floor((double)f * (1 << 16) + 0.5);
+  if (!(v >= (double)INT_MIN)) return INT_MIN;  // also catches NaN
+  if (v > (double)INT_MAX) return INT_MAX;
+  return (int)v;
+}
 
 void SharpYuvComputeConversionMatrix(const SharpYuvColorSpace* yuv_color_space,
                                      SharpYuvConversionMatrix* matrix) {
-  const float kr = yuv_color_space->kr;
-  const float kb = yuv_color_space->kb;
-  const float kg = 1.0f - kr - kb;
-  const float cb = 0.5f / (1.0f - kb);
-  const float cr = 0.5f / (1.0f - kr);
-
-  const int raw_bit_depth = yuv_color_space->bit_depth;
-  const int bit_depth =
-      raw_bit_depth < 8 ? 8 : (raw_bit_depth > 12 ? 12 : raw_bit_depth);
-  const int shift = bit_depth - 8;
-
-  const float denom = (float)((1 << bit_depth) - 1);
-  float scale_y = 1.0f;
-  float add_y = 0.0f;
-  float scale_u = cb;
-  float scale_v = cr;
-  float add_uv = (float)(128 << shift);
+  float kr;
+  float kb;
+  float kg;
+  float cb;
+  float cr;
+  int raw_bit_depth;
+  int bit_depth;
+  int shift;
+  float denom;
+  float scale_y;
+  float add_y;
+  float scale_u;
+  float scale_v;
+  float add_uv;
+  if (matrix == NULL) return;
+  // This entry point cannot report an error, so invalid input yields a
+  // defined all-zero matrix instead of dereferencing NULL, dividing by
+  // (1 - kr) / (1 - kb) == 0, or converting an infinite/NaN coefficient
+  // to int (all undefined). An out-of-range bit_depth is clamped below,
+  // matching the existing handling for this void entry point.
+  if (yuv_color_space == NULL ||
+      (yuv_color_space->range != kSharpYuvRangeFull &&
+       yuv_color_space->range != kSharpYuvRangeLimited) ||
+      !(yuv_color_space->kr >= 0.0f && yuv_color_space->kr < 1.0f) ||
+      !(yuv_color_space->kb >= 0.0f && yuv_color_space->kb < 1.0f) ||
+      !(yuv_color_space->kr + yuv_color_space->kb <= 1.0f)) {
+    memset(matrix, 0, sizeof(*matrix));
+    return;
+  }
+  kr = yuv_color_space->kr;
+  kb = yuv_color_space->kb;
+  kg = 1.0f - kr - kb;
+  cb = 0.5f / (1.0f - kb);
+  cr = 0.5f / (1.0f - kr);
+  raw_bit_depth = yuv_color_space->bit_depth;
+  bit_depth = raw_bit_depth < 8 ? 8 : (raw_bit_depth > 12 ? 12 : raw_bit_depth);
+  shift = bit_depth - 8;
+  denom = (float)((1 << bit_depth) - 1);
+  scale_y = 1.0f;
+  add_y = 0.0f;
+  scale_u = cb;
+  scale_v = cr;
+  add_uv = (float)(128 << shift);
 
   if (yuv_color_space->range == kSharpYuvRangeLimited) {
     scale_y *= (219 << shift) / denom;

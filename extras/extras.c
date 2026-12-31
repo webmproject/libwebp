@@ -15,6 +15,8 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>  // for fabs, ceil
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "./sharpyuv_risk_table.h"
@@ -37,9 +39,16 @@ int WebPGetExtrasVersion(void) {
 
 //------------------------------------------------------------------------------
 
+// Returns true iff 'pic' is non-NULL and its dimensions are within the
+// bounds WebPValidatePicture() enforces (positive, at most INT_MAX / 4).
+static int CheckImportDimensions(const WebPPicture* const pic) {
+  return pic != NULL && pic->width > 0 && pic->width <= INT_MAX / 4 &&
+         pic->height > 0 && pic->height <= INT_MAX / 4;
+}
+
 int WebPImportGray(const uint8_t* gray_data, WebPPicture* pic) {
   int y, width, uv_width;
-  if (pic == NULL || gray_data == NULL) return 0;
+  if (gray_data == NULL || !CheckImportDimensions(pic)) return 0;
   pic->colorspace = WEBP_YUV420;
   pic->use_argb = 0;
   if (!WebPPictureAlloc(pic)) return 0;
@@ -59,7 +68,7 @@ int WebPImportGray(const uint8_t* gray_data, WebPPicture* pic) {
 int WebPImportRGB565(const uint8_t* rgb565, WebPPicture* pic) {
   int x, y;
   uint32_t* dst;
-  if (pic == NULL || rgb565 == NULL) return 0;
+  if (rgb565 == NULL || !CheckImportDimensions(pic)) return 0;
   pic->colorspace = WEBP_YUV420;
   pic->use_argb = 1;
   if (!WebPPictureAlloc(pic)) return 0;
@@ -92,7 +101,7 @@ int WebPImportRGB565(const uint8_t* rgb565, WebPPicture* pic) {
 int WebPImportRGB4444(const uint8_t* rgb4444, WebPPicture* pic) {
   int x, y;
   uint32_t* dst;
-  if (pic == NULL || rgb4444 == NULL) return 0;
+  if (rgb4444 == NULL || !CheckImportDimensions(pic)) return 0;
   pic->colorspace = WEBP_YUV420;
   pic->use_argb = 1;
   if (!WebPPictureAlloc(pic)) return 0;
@@ -131,8 +140,12 @@ int WebPImportColorMappedARGB(const uint8_t* indexed, int indexed_stride,
   uint32_t* dst;
   // 256 as the input buffer is uint8_t.
   assert(MAX_PALETTE_SIZE <= 256);
-  if (pic == NULL || indexed == NULL || indexed_stride < pic->width ||
-      palette == NULL || palette_size > MAX_PALETTE_SIZE || palette_size <= 0) {
+  if (!CheckImportDimensions(pic) || indexed == NULL ||
+      indexed_stride < pic->width || palette == NULL ||
+      palette_size > MAX_PALETTE_SIZE || palette_size <= 0 ||
+      // Keep the row-pointer walk inside ptrdiff_t range.
+      (int64_t)(pic->height - 1) * indexed_stride + pic->width >
+          (int64_t)PTRDIFF_MAX) {
     return 0;
   }
   pic->use_argb = 1;
@@ -147,8 +160,10 @@ int WebPImportColorMappedARGB(const uint8_t* indexed, int indexed_stride,
       }
       dst[x] = palette[indexed[x]];
     }
-    indexed += indexed_stride;
-    dst += pic->argb_stride;
+    if (y + 1 < pic->height) {
+      indexed += indexed_stride;
+      dst += pic->argb_stride;
+    }
   }
   return 1;
 }
@@ -158,12 +173,17 @@ int WebPImportColorMappedARGB(const uint8_t* indexed, int indexed_stride,
 int WebPUnmultiplyARGB(WebPPicture* pic) {
   int y;
   uint32_t* dst;
-  if (pic == NULL || pic->use_argb != 1 || pic->argb == NULL) return 0;
+  if (pic == NULL || pic->use_argb != 1 || pic->argb == NULL ||
+      !CheckImportDimensions(pic) ||
+      !CheckMemoryBounds(pic->argb, pic->argb_stride, (int)sizeof(*pic->argb),
+                         pic->width, pic->height)) {
+    return 0;
+  }
   WebPInitAlphaProcessing();
   dst = pic->argb;
   for (y = 0; y < pic->height; ++y) {
     WebPMultARGBRow(dst, pic->width, /*inverse=*/1);
-    dst += pic->argb_stride;
+    if (y + 1 < pic->height) dst += pic->argb_stride;
   }
   return 1;
 }
@@ -179,10 +199,11 @@ static const int kYuvHalf = 1 << (YUV_FIX - 1);
 // values are preserved and 1:1 mapped:
 //  ConvertValue(0) = 0
 //  ConvertValue((256 << 16) - 1) = rgb_sampling_size - 1
-static int SharpYuvConvertValueToSampledIdx(int v, int rgb_sampling_size) {
+static int SharpYuvConvertValueToSampledIdx(int64_t v, int rgb_sampling_size) {
+  int idx;
   v = (v + kYuvHalf) >> YUV_FIX;
-  v = (v < 0) ? 0 : (v > 255) ? 255 : v;
-  return (v * (rgb_sampling_size - 1)) / 255;
+  idx = (v < 0) ? 0 : (v > 255) ? 255 : (int)v;
+  return (idx * (rgb_sampling_size - 1)) / 255;
 }
 
 #undef YUV_FIX
@@ -193,17 +214,20 @@ static int SharpYuvConvertValueToSampledIdx(int v, int rgb_sampling_size) {
 static int SharpYuvConvertToYuvSharpnessIndex(
     int r, int g, int b, const SharpYuvConversionMatrix* matrix,
     int precomputed_scores_table_sampling) {
+  // int64_t intermediates: the matrix is caller-supplied, so
+  // coeff * sample can overflow int for extreme coefficients. The
+  // result is clamped to [0, 255] in SharpYuvConvertValueToSampledIdx().
   const int y = SharpYuvConvertValueToSampledIdx(
-      matrix->rgb_to_y[0] * r + matrix->rgb_to_y[1] * g +
-          matrix->rgb_to_y[2] * b + matrix->rgb_to_y[3],
+      (int64_t)matrix->rgb_to_y[0] * r + (int64_t)matrix->rgb_to_y[1] * g +
+          (int64_t)matrix->rgb_to_y[2] * b + matrix->rgb_to_y[3],
       precomputed_scores_table_sampling);
   const int u = SharpYuvConvertValueToSampledIdx(
-      matrix->rgb_to_u[0] * r + matrix->rgb_to_u[1] * g +
-          matrix->rgb_to_u[2] * b + matrix->rgb_to_u[3],
+      (int64_t)matrix->rgb_to_u[0] * r + (int64_t)matrix->rgb_to_u[1] * g +
+          (int64_t)matrix->rgb_to_u[2] * b + matrix->rgb_to_u[3],
       precomputed_scores_table_sampling);
   const int v = SharpYuvConvertValueToSampledIdx(
-      matrix->rgb_to_v[0] * r + matrix->rgb_to_v[1] * g +
-          matrix->rgb_to_v[2] * b + matrix->rgb_to_v[3],
+      (int64_t)matrix->rgb_to_v[0] * r + (int64_t)matrix->rgb_to_v[1] * g +
+          (int64_t)matrix->rgb_to_v[2] * b + matrix->rgb_to_v[3],
       precomputed_scores_table_sampling);
   return y + u * precomputed_scores_table_sampling +
          v * precomputed_scores_table_sampling *
@@ -219,11 +243,11 @@ static void SharpYuvRowToYuvSharpnessIndex(
   int i;
   assert(rgb_bit_depth == 8);
   (void)rgb_bit_depth;  // Unused for now.
-  for (i = 0; i < width;
-       ++i, r_ptr += rgb_step, g_ptr += rgb_step, b_ptr += rgb_step) {
-    dst[i] =
-        SharpYuvConvertToYuvSharpnessIndex(r_ptr[0], g_ptr[0], b_ptr[0], matrix,
-                                           precomputed_scores_table_sampling);
+  for (i = 0; i < width; ++i) {
+    const ptrdiff_t off = (ptrdiff_t)i * rgb_step;
+    dst[i] = SharpYuvConvertToYuvSharpnessIndex(
+        r_ptr[off], g_ptr[off], b_ptr[off], matrix,
+        precomputed_scores_table_sampling);
   }
 }
 
@@ -293,7 +317,7 @@ static double MovingWindowRecord(MovingWindow* const w, double value,
 
 #undef WINDOW_SIZE
 
-// Reverses the low 'bits' bits of v, bits in [0, 16].
+// Reverses the low 'bits' bits of v, bits in [0, 30].
 static int BitReversal16b(int v, int bits) {
   int r = 0;
   int i;
@@ -369,8 +393,8 @@ static int DoEstimateRisk(const uint8_t* r_ptr, const uint8_t* g_ptr,
       (uint16_t*)WebPSafeMalloc((uint64_t)width * 2, sizeof(uint16_t));
   uint16_t* row1 = rows;
   uint16_t* row2 = (rows != NULL) ? rows + width : NULL;
-  // height is capped well under 16 bits (WEBP_MAX_DIMENSION), so num_bands
-  // stays small and bits stays under 16, as required by BitReversal16b().
+  // num_bands <= (INT_MAX - 1) / kBandHeight < 2^28, so bits stays well
+  // under 31 and (1 << bits) cannot overflow.
   const int num_bands = (height - 1 + kBandHeight - 1) / kBandHeight;
   int bits = 0;
   int cursor = 0;
@@ -379,7 +403,7 @@ static int DoEstimateRisk(const uint8_t* r_ptr, const uint8_t* g_ptr,
   if (rows == NULL) return 0;
 
   while ((1 << bits) < num_bands) ++bits;
-  assert(bits <= 16);
+  assert(bits < 31);
   MovingWindowInit(&frac_trend);
   MovingWindowInit(&score_trend);
 
@@ -443,13 +467,32 @@ static int SharpYuvEstimate420RiskImpl(const void* r_ptr, const void* g_ptr,
                                        int width, int height,
                                        const SharpYuvOptions* options,
                                        int full_scan, float* score) {
-  if (width < 1 || height < 1 || width == INT_MAX || height == INT_MAX ||
+  if (width < 1 || height < 1 || width == INT_MAX || height >= INT_MAX - 6 ||
       r_ptr == NULL || g_ptr == NULL || b_ptr == NULL || options == NULL ||
       options->yuv_matrix == NULL || score == NULL) {
     return 0;
   }
   if (rgb_bit_depth != 8) {
     return 0;
+  }
+  {
+    // Same step/stride contract SharpYuvConvertWithOptions() enforces
+    // (and extras.h now documents): a non-zero step, and a stride that
+    // covers a full row. Negative step/stride (flipped images) stay
+    // valid. Without this, e.g. rgb_step == INT_MAX walked the row
+    // pointers straight out of the caller's buffer.
+    const uint64_t abs_step =
+        (uint64_t)((rgb_step < 0) ? -(int64_t)rgb_step : (int64_t)rgb_step);
+    const uint64_t abs_stride =
+        (uint64_t)((rgb_stride < 0) ? -(int64_t)rgb_stride
+                                    : (int64_t)rgb_stride);
+    if (abs_step == 0 || abs_stride < (uint64_t)width * abs_step ||
+        // Keep every row/column pointer offset inside ptrdiff_t range.
+        (uint64_t)(height - 1) * abs_stride + (uint64_t)(width - 1) * abs_step +
+                1 >
+            (uint64_t)PTRDIFF_MAX) {
+      return 0;
+    }
   }
 
   if (width <= 4 || height <= 4) {
