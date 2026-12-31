@@ -686,3 +686,86 @@ TEST(DemuxAPITest, AnmfTrailingOversizedOrTruncatedChunkRejected) {
     EXPECT_EQ(state, WEBP_DEMUX_PARSE_ERROR);
   }
 }
+
+TEST(DemuxAPITest, DuplicateSingletonChunksIgnored) {
+  struct ChunkCase {
+    const char* fourcc;
+    uint8_t flag;
+  };
+  struct Variant {
+    uint8_t flags;
+    int count;
+    int stored;
+  };
+  for (const ChunkCase& tc :
+       {ChunkCase{"ICCP", ICCP_FLAG}, ChunkCase{"EXIF", EXIF_FLAG},
+        ChunkCase{"XMP ", XMP_FLAG}}) {
+    SCOPED_TRACE(tc.fourcc);
+    // RFC 9649: readers MAY ignore all except the first 'ICCP', 'EXIF', or
+    // 'XMP ' chunk. A chunk without its flag is ignored, and a flag without
+    // its chunk is not fatal.
+    for (const Variant& variant :
+         {Variant{tc.flag, 2, 1}, Variant{0, 1, 0}, Variant{tc.flag, 0, 0}}) {
+      std::vector<uint8_t> body = {'W', 'E', 'B', 'P'};
+      const std::vector<uint8_t> vp8x = {
+          variant.flags, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+      AppendChunk("VP8X", vp8x, &body);
+      if (variant.count > 0) AppendChunkStr(tc.fourcc, "first", &body);
+      if (variant.count > 1) AppendChunkStr(tc.fourcc, "second", &body);
+      AppendChunk("VP8L", {0x2f, 0, 0, 0, 0}, &body);
+      std::vector<uint8_t> riff;
+      AppendChunkStr(
+          "RIFF",
+          std::string(reinterpret_cast<const char*>(body.data()), body.size()),
+          &riff);
+      WebPData data = {riff.data(), riff.size()};
+      WebPDemuxer* const dmux = WebPDemux(&data);
+      ASSERT_NE(dmux, nullptr);
+      WebPChunkIterator iter;
+      EXPECT_EQ(WebPDemuxGetChunk(dmux, tc.fourcc, 1, &iter), variant.stored);
+      if (variant.stored) {
+        EXPECT_EQ(iter.num_chunks, 1);
+        EXPECT_EQ(iter.chunk.size, 5u);
+        EXPECT_EQ(memcmp(iter.chunk.bytes, "first", 5), 0);
+        WebPDemuxReleaseChunkIterator(&iter);
+      }
+      WebPDemuxDelete(dmux);
+    }
+  }
+
+  // A second 'ANIM' chunk is ignored; the first one wins.
+  std::vector<uint8_t> anim(ANIM_CHUNK_SIZE, 0);
+  anim[4] = 7;  // loop count of the duplicate
+  std::vector<uint8_t> trailing;
+  AppendChunk("ANIM", anim, &trailing);
+  std::vector<uint8_t> webp = BuildAnimatedWebP(ANIMATION_FLAG, {}, trailing);
+  WebPData data = {webp.data(), webp.size()};
+  WebPDemuxer* dmux = WebPDemux(&data);
+  ASSERT_NE(dmux, nullptr);
+  EXPECT_EQ(WebPDemuxGetI(dmux, WEBP_FF_FRAME_COUNT), 2u);
+  EXPECT_EQ(WebPDemuxGetI(dmux, WEBP_FF_LOOP_COUNT), 0u);
+  WebPDemuxDelete(dmux);
+
+  // RFC 9649: an 'ANIM' chunk without the Animation flag MUST be ignored,
+  // so a still image carrying one still parses.
+  std::vector<uint8_t> body = {'W', 'E', 'B', 'P'};
+  const std::vector<uint8_t> vp8x = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  AppendChunk("VP8X", vp8x, &body);
+  AppendChunk("ANIM", anim, &body);
+  AppendChunk("VP8L", {0x2f, 0, 0, 0, 0}, &body);
+  std::vector<uint8_t> riff;
+  AppendChunkStr(
+      "RIFF",
+      std::string(reinterpret_cast<const char*>(body.data()), body.size()),
+      &riff);
+  data = {riff.data(), riff.size()};
+  dmux = WebPDemux(&data);
+  ASSERT_NE(dmux, nullptr);
+  EXPECT_EQ(WebPDemuxGetI(dmux, WEBP_FF_FRAME_COUNT), 1u);
+  WebPDemuxDelete(dmux);
+
+  // 'ANMF' chunks without the Animation flag are still invalid.
+  webp = BuildAnimatedWebP(0, {}, {});
+  data = {webp.data(), webp.size()};
+  EXPECT_EQ(WebPDemux(&data), nullptr);
+}

@@ -521,6 +521,9 @@ static ParseStatus ParseVP8XChunks(WebPDemuxer* const dmux) {
   const int is_animation = !!(dmux->feature_flags & ANIMATION_FLAG);
   MemBuffer* const mem = &dmux->mem;
   int anim_chunks = 0;
+  int iccp_chunks = 0;
+  int exif_chunks = 0;
+  int xmp_chunks = 0;
   ParseStatus status = PARSE_OK;
 
   do {
@@ -550,36 +553,47 @@ static ParseStatus ParseVP8XChunks(WebPDemuxer* const dmux) {
         break;
       }
       case MKFOURCC('A', 'N', 'I', 'M'): {
+        // RFC 9649: an 'ANIM' chunk present without the Animation flag
+        // MUST be ignored. Ignore duplicate 'ANIM' chunks as well, keeping
+        // the first one.
+        if (!is_animation || anim_chunks > 0) {
+          store_chunk = 0;
+          goto Skip;
+        }
         if (chunk_size_padded < ANIM_CHUNK_SIZE) return PARSE_ERROR;
 
         if (MemDataSize(mem) < chunk_size_padded) {
           status = PARSE_NEED_MORE_DATA;
-        } else if (anim_chunks == 0) {
+        } else {
           ++anim_chunks;
           dmux->bgcolor = ReadLE32(mem);
           dmux->loop_count = ReadLE16s(mem);
           Skip(mem, chunk_size_padded - ANIM_CHUNK_SIZE);
-        } else {
-          store_chunk = 0;
-          goto Skip;
         }
         break;
       }
       case MKFOURCC('A', 'N', 'M', 'F'): {
-        if (anim_chunks == 0) return PARSE_ERROR;  // 'ANIM' precedes frames.
+        if (!is_animation || anim_chunks == 0)
+          return PARSE_ERROR;  // 'ANIM' precedes frames.
         status = ParseAnimationFrame(dmux, chunk_size_padded);
         break;
       }
+        // RFC 9649: there SHOULD be at most one 'ICCP', 'EXIF', and 'XMP '
+      // chunk, and readers MAY ignore all except the first one. Store only
+      // the first chunk of each type, and only when its flag is set.
       case MKFOURCC('I', 'C', 'C', 'P'): {
-        store_chunk = !!(dmux->feature_flags & ICCP_FLAG);
+        store_chunk = !!(dmux->feature_flags & ICCP_FLAG) && iccp_chunks == 0;
+        ++iccp_chunks;
         goto Skip;
       }
       case MKFOURCC('E', 'X', 'I', 'F'): {
-        store_chunk = !!(dmux->feature_flags & EXIF_FLAG);
+        store_chunk = !!(dmux->feature_flags & EXIF_FLAG) && exif_chunks == 0;
+        ++exif_chunks;
         goto Skip;
       }
       case MKFOURCC('X', 'M', 'P', ' '): {
-        store_chunk = !!(dmux->feature_flags & XMP_FLAG);
+        store_chunk = !!(dmux->feature_flags & XMP_FLAG) && xmp_chunks == 0;
+        ++xmp_chunks;
         goto Skip;
       }
       Skip:
@@ -606,7 +620,6 @@ static ParseStatus ParseVP8XChunks(WebPDemuxer* const dmux) {
       status = PARSE_NEED_MORE_DATA;
     }
   } while (status == PARSE_OK);
-
   return status;
 }
 
