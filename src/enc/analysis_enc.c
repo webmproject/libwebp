@@ -315,7 +315,7 @@ static int MBAnalyzeBestUVMode(VP8EncIterator* const it) {
 }
 
 static void MBAnalyze(VP8EncIterator* const it, int alphas[MAX_ALPHA + 1],
-                      int* const alpha, int* const uv_alpha) {
+                      int64_t* const alpha, int64_t* const uv_alpha) {
   const VP8Encoder* const enc = it->enc;
   int best_alpha, best_uv_alpha;
 
@@ -377,7 +377,7 @@ WEBP_NODISCARD static int ResetAllMBInfo(VP8Encoder* const enc) {
 typedef struct {
   WebPWorker worker;
   int alphas[MAX_ALPHA + 1];
-  int alpha, uv_alpha;
+  int64_t alpha, uv_alpha;
   VP8EncIterator it;
   int delta_progress;
 } SegmentJob;
@@ -476,8 +476,8 @@ int VP8EncAnalyze(VP8Encoder* const enc) {
     }
     worker_interface->End(&main_job.worker);
     if (ok) {
-      enc->alpha = main_job.alpha / total_mb;
-      enc->uv_alpha = main_job.uv_alpha / total_mb;
+      enc->alpha = (int)(main_job.alpha / total_mb);
+      enc->uv_alpha = (int)(main_job.uv_alpha / total_mb);
       AssignSegments(enc, main_job.alphas);
     }
   } else {  // Use only one default segment.
