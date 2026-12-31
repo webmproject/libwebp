@@ -175,25 +175,40 @@ static int ReadFileToWebPData(const char* const filename,
 // MemBuffer object.
 
 static void InitMemBuffer(MemBuffer* const mem, const WebPData* webp_data) {
+  if (webp_data == NULL || webp_data->bytes == NULL) {
+    mem->buf = NULL;
+    mem->start = 0;
+    mem->end = 0;
+    return;
+  }
   mem->buf = webp_data->bytes;
   mem->start = 0;
   mem->end = webp_data->size;
 }
 
 static size_t MemDataSize(const MemBuffer* const mem) {
-  return (mem->end - mem->start);
+  return (mem->start <= mem->end) ? (mem->end - mem->start) : 0;
 }
 
 static const uint8_t* GetBuffer(MemBuffer* const mem) {
   return mem->buf + mem->start;
 }
 
-static void Skip(MemBuffer* const mem, size_t size) { mem->start += size; }
+static void Skip(MemBuffer* const mem, size_t size) {
+  if (size > MemDataSize(mem)) {
+    mem->start = mem->end;
+  } else {
+    mem->start += size;
+  }
+}
 
 static uint32_t ReadMemBufLE32(MemBuffer* const mem) {
-  const uint8_t* const data = mem->buf + mem->start;
-  const uint32_t val = GetLE32(data);
+  const uint8_t* data;
+  uint32_t val;
   assert(MemDataSize(mem) >= 4);
+  if (mem->buf == NULL || MemDataSize(mem) < 4) return 0;
+  data = mem->buf + mem->start;
+  val = GetLE32(data);
   Skip(mem, 4);
   return val;
 }
@@ -203,14 +218,15 @@ static uint32_t ReadMemBufLE32(MemBuffer* const mem) {
 
 static int GetBits(const uint8_t* const data, size_t data_size, size_t nb,
                    int* val, uint64_t* const bit_pos) {
+  if (data == NULL || val == NULL || bit_pos == NULL || nb > 31) return 0;
   *val = 0;
   while (nb-- > 0) {
     const uint64_t p = (*bit_pos)++;
     if ((p >> 3) >= data_size) {
       return 0;
     } else {
-      const int bit = !!(data[p >> 3] & (128 >> ((p & 7))));
-      *val = (*val << 1) | bit;
+      const uint32_t bit = !!(data[p >> 3] & (128u >> (p & 7)));
+      *val = (int)(((uint32_t)*val << 1) | bit);
     }
   }
   return 1;
@@ -323,20 +339,29 @@ static WebPInfoStatus ParseLossyFilterHeader(const WebPInfo* const webp_info,
 
 static WebPInfoStatus ParseLossyHeader(const ChunkData* const chunk_data,
                                        const WebPInfo* const webp_info) {
-  const uint8_t* data = chunk_data->payload;
-  size_t data_size = chunk_data->size - CHUNK_HEADER_SIZE;
-  const uint32_t bits = (uint32_t)data[0] | (data[1] << 8) | (data[2] << 16);
-  const int key_frame = !(bits & 1);
-  const int profile = (bits >> 1) & 7;
-  const int display = (bits >> 4) & 1;
-  const uint32_t partition0_length = (bits >> 5);
+  const uint8_t* data;
+  size_t data_size;
+  uint32_t bits;
+  int key_frame, profile, display;
+  uint32_t partition0_length;
   WebPInfoStatus status = WEBP_INFO_OK;
   uint64_t bit_position = 0;
   uint64_t* const bit_pos = &bit_position;
   int colorspace, clamp_type;
   printf("  Parsing lossy bitstream...\n");
-  // Calling WebPGetFeatures() in ProcessImageChunk() should ensure this.
-  assert(chunk_data->size >= CHUNK_HEADER_SIZE + 10);
+  if (chunk_data == NULL || chunk_data->payload == NULL ||
+      chunk_data->size < CHUNK_HEADER_SIZE + VP8_FRAME_HEADER_SIZE) {
+    LOG_ERROR("Truncated lossy bitstream.");
+    return WEBP_INFO_TRUNCATED_DATA;
+  }
+  data = chunk_data->payload;
+  data_size = chunk_data->size - CHUNK_HEADER_SIZE;
+  bits =
+      (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16);
+  key_frame = !(bits & 1);
+  profile = (int)((bits >> 1) & 7);
+  display = (int)((bits >> 4) & 1);
+  partition0_length = (bits >> 5);
   if (profile > 3) {
     LOG_ERROR("Unknown profile.");
     return WEBP_INFO_BITSTREAM_ERROR;
@@ -351,7 +376,7 @@ static WebPInfoStatus ParseLossyHeader(const ChunkData* const chunk_data,
       "  Key frame:        %s\n"
       "  Profile:          %d\n"
       "  Display:          Yes\n"
-      "  Part. 0 length:   %d\n",
+      "  Part. 0 length:   %u\n",
       key_frame ? "Yes" : "No", profile, partition0_length);
   if (key_frame) {
     if (!(data[0] == 0x9d && data[1] == 0x01 && data[2] == 0x2a)) {
@@ -384,27 +409,29 @@ static WebPInfoStatus ParseLossyHeader(const ChunkData* const chunk_data,
   status = ParseLossyFilterHeader(webp_info, data, data_size, bit_pos);
   if (status != WEBP_INFO_OK) return status;
   {  // Partition number and size.
-    const uint8_t* part_size = data + partition0_length;
+    const uint8_t* const part_size = data + partition0_length;
     int num_parts, i;
+    size_t part_size_bytes;
     size_t part_data_size;
     GET_BITS(num_parts, 2);
     num_parts = 1 << num_parts;
-    if ((int)(data_size - partition0_length) < (num_parts - 1) * 3) {
+    part_size_bytes = (size_t)(num_parts - 1) * 3;
+    if (data_size - partition0_length < part_size_bytes) {
       LOG_ERROR("Truncated lossy bitstream.");
       return WEBP_INFO_TRUNCATED_DATA;
     }
-    part_data_size = data_size - partition0_length - (num_parts - 1) * 3;
+    part_data_size = data_size - partition0_length - part_size_bytes;
     printf("  Total partitions: %d\n", num_parts);
     for (i = 1; i < num_parts; ++i) {
+      const uint8_t* const p = part_size + (size_t)(i - 1) * 3;
       const size_t psize =
-          part_size[0] | (part_size[1] << 8) | (part_size[2] << 16);
+          (size_t)p[0] | ((size_t)p[1] << 8) | ((size_t)p[2] << 16);
       if (psize > part_data_size) {
         LOG_ERROR("Truncated partition.");
         return WEBP_INFO_TRUNCATED_DATA;
       }
-      printf("  Part. %d length:   %d\n", i, (int)psize);
+      printf("  Part. %d length:   %u\n", i, (unsigned int)psize);
       part_data_size -= psize;
-      part_size += 3;
     }
   }
   // Quantizer.
@@ -442,14 +469,15 @@ static WebPInfoStatus ParseLossyHeader(const ChunkData* const chunk_data,
 static int LLGetBits(const uint8_t* const data, size_t data_size, size_t nb,
                      int* val, uint64_t* const bit_pos) {
   uint32_t i = 0;
+  if (data == NULL || val == NULL || bit_pos == NULL || nb > 31) return 0;
   *val = 0;
   while (i < nb) {
     const uint64_t p = (*bit_pos)++;
     if ((p >> 3) >= data_size) {
       return 0;
     } else {
-      const int bit = !!(data[p >> 3] & (1 << ((p & 7))));
-      *val = *val | (bit << i);
+      const uint32_t bit = !!(data[p >> 3] & (1u << (p & 7)));
+      *val = (int)((uint32_t)*val | (bit << i));
       ++i;
     }
   }
@@ -496,16 +524,19 @@ static WebPInfoStatus ParseLosslessTransform(WebPInfo* const webp_info,
 
 static WebPInfoStatus ParseLosslessHeader(const ChunkData* const chunk_data,
                                           WebPInfo* const webp_info) {
-  const uint8_t* data = chunk_data->payload;
-  size_t data_size = chunk_data->size - CHUNK_HEADER_SIZE;
+  const uint8_t* data;
+  size_t data_size;
   uint64_t bit_position = 0;
   uint64_t* const bit_pos = &bit_position;
   WebPInfoStatus status;
   printf("  Parsing lossless bitstream...\n");
-  if (data_size < VP8L_FRAME_HEADER_SIZE) {
+  if (chunk_data == NULL || chunk_data->payload == NULL ||
+      chunk_data->size < CHUNK_HEADER_SIZE + VP8L_FRAME_HEADER_SIZE) {
     LOG_ERROR("Truncated lossless bitstream.");
     return WEBP_INFO_TRUNCATED_DATA;
   }
+  data = chunk_data->payload;
+  data_size = chunk_data->size - CHUNK_HEADER_SIZE;
   if (data[0] != VP8L_MAGIC_BYTE) {
     LOG_ERROR("Invalid lossless bitstream signature.");
     return WEBP_INFO_BITSTREAM_ERROR;
@@ -532,12 +563,15 @@ static WebPInfoStatus ParseLosslessHeader(const ChunkData* const chunk_data,
 
 static WebPInfoStatus ParseAlphaHeader(const ChunkData* const chunk_data,
                                        WebPInfo* const webp_info) {
-  const uint8_t* data = chunk_data->payload;
-  size_t data_size = chunk_data->size - CHUNK_HEADER_SIZE;
-  if (data_size <= ALPHA_HEADER_LEN) {
+  const uint8_t* data;
+  size_t data_size;
+  if (chunk_data == NULL || chunk_data->payload == NULL ||
+      chunk_data->size <= CHUNK_HEADER_SIZE + ALPHA_HEADER_LEN) {
     LOG_ERROR("Truncated ALPH chunk.");
     return WEBP_INFO_TRUNCATED_DATA;
   }
+  data = chunk_data->payload;
+  data_size = chunk_data->size - CHUNK_HEADER_SIZE;
   printf("  Parsing ALPH chunk...\n");
   {
     const int compression_method = (data[0] >> 0) & 0x03;
@@ -600,7 +634,7 @@ static WebPInfoStatus ParseRIFFHeader(WebPInfo* const webp_info,
   riff_size += CHUNK_HEADER_SIZE;
   if (!webp_info->quiet) {
     printf("RIFF HEADER:\n");
-    printf("  File size: %6d\n", (int)riff_size);
+    printf("  File size: %6lu\n", (unsigned long)riff_size);
   }
   if (riff_size < mem->end) {
     LOG_WARN("RIFF size is smaller than the file size.");
@@ -624,13 +658,15 @@ static WebPInfoStatus ParseChunk(const WebPInfo* const webp_info,
     const size_t chunk_start_offset = mem->start;
     const uint32_t fourcc = ReadMemBufLE32(mem);
     const uint32_t payload_size = ReadMemBufLE32(mem);
-    const uint32_t payload_size_padded = payload_size + (payload_size & 1);
-    const size_t chunk_size = CHUNK_HEADER_SIZE + payload_size_padded;
+    uint32_t payload_size_padded;
+    size_t chunk_size;
     int i;
     if (payload_size > MAX_CHUNK_PAYLOAD) {
       LOG_ERROR("Size of chunk payload is over limit.");
       return WEBP_INFO_INVALID_PARAM;
     }
+    payload_size_padded = payload_size + (payload_size & 1);
+    chunk_size = (size_t)CHUNK_HEADER_SIZE + payload_size_padded;
     if (payload_size_padded > MemDataSize(mem)) {
       LOG_ERROR("Truncated data detected when parsing chunk payload.");
       return WEBP_INFO_TRUNCATED_DATA;
@@ -669,7 +705,8 @@ static WebPInfoStatus ProcessVP8XChunk(const ChunkData* const chunk_data,
     LOG_ERROR("Already seen a VP8/VP8L/VP8X chunk when parsing VP8X chunk.");
     return WEBP_INFO_PARSE_ERROR;
   }
-  if (chunk_data->size != VP8X_CHUNK_SIZE + CHUNK_HEADER_SIZE) {
+  if (chunk_data->payload == NULL ||
+      chunk_data->size != VP8X_CHUNK_SIZE + CHUNK_HEADER_SIZE) {
     LOG_ERROR("Corrupted VP8X chunk.");
     return WEBP_INFO_PARSE_ERROR;
   }
@@ -708,7 +745,8 @@ static WebPInfoStatus ProcessANIMChunk(const ChunkData* const chunk_data,
     LOG_ERROR("ANIM chunk detected before VP8X chunk.");
     return WEBP_INFO_PARSE_ERROR;
   }
-  if (chunk_data->size != ANIM_CHUNK_SIZE + CHUNK_HEADER_SIZE) {
+  if (chunk_data->payload == NULL ||
+      chunk_data->size != ANIM_CHUNK_SIZE + CHUNK_HEADER_SIZE) {
     LOG_ERROR("Corrupted ANIM chunk.");
     return WEBP_INFO_PARSE_ERROR;
   }
@@ -739,7 +777,8 @@ static WebPInfoStatus ProcessANMFChunk(const ChunkData* const chunk_data,
     LOG_ERROR("ANMF chunk detected before ANIM chunk.");
     return WEBP_INFO_PARSE_ERROR;
   }
-  if (chunk_data->size <= CHUNK_HEADER_SIZE + ANMF_CHUNK_SIZE) {
+  if (chunk_data->payload == NULL ||
+      chunk_data->size <= CHUNK_HEADER_SIZE + ANMF_CHUNK_SIZE) {
     LOG_ERROR("Truncated data detected when parsing ANMF chunk.");
     return WEBP_INFO_TRUNCATED_DATA;
   }
@@ -783,21 +822,28 @@ static WebPInfoStatus ProcessANMFChunk(const ChunkData* const chunk_data,
 
 static WebPInfoStatus ProcessImageChunk(const ChunkData* const chunk_data,
                                         WebPInfo* const webp_info) {
-  const uint8_t* data = chunk_data->payload - CHUNK_HEADER_SIZE;
+  const uint8_t* data;
   WebPBitstreamFeatures features;
-  const VP8StatusCode vp8_status =
-      WebPGetFeatures(data, chunk_data->size, &features);
+  VP8StatusCode vp8_status;
+  if (chunk_data == NULL || chunk_data->payload == NULL ||
+      chunk_data->size < CHUNK_HEADER_SIZE) {
+    LOG_ERROR("Truncated image chunk.");
+    return WEBP_INFO_TRUNCATED_DATA;
+  }
+  data = chunk_data->payload - CHUNK_HEADER_SIZE;
+  vp8_status = WebPGetFeatures(data, chunk_data->size, &features);
   if (vp8_status != VP8_STATUS_OK) {
     LOG_ERROR("VP8/VP8L bitstream error.");
     return WEBP_INFO_BITSTREAM_ERROR;
   }
   if (!webp_info->quiet) {
-    assert(features.format >= 0 && features.format <= 2);
+    const int format =
+        (features.format >= 0 && features.format <= 2) ? features.format : 0;
     printf(
         "  Width: %d\n  Height: %d\n  Alpha: %d\n  Animation: %d\n"
         "  Format: %s (%d)\n",
         features.width, features.height, features.has_alpha,
-        features.has_animation, kFormats[features.format], features.format);
+        features.has_animation, kFormats[format], features.format);
   }
   if (webp_info->is_processing_anim_frame) {
     ++webp_info->anmf_subchunk_counts[chunk_data->id == CHUNK_VP8 ? 0 : 1];
@@ -925,22 +971,30 @@ static WebPInfoStatus ProcessChunk(const ChunkData* const chunk_data,
                                    WebPInfo* const webp_info) {
   WebPInfoStatus status = WEBP_INFO_OK;
   ChunkID id = chunk_data->id;
-  if (chunk_data->id == CHUNK_UNKNOWN) {
-    char error_message[50];
-    snprintf(error_message, 50, "Unknown chunk at offset %6d, length %6d",
-             (int)chunk_data->offset, (int)chunk_data->size);
-    LOG_WARN(error_message);
+  if ((unsigned int)id >= (unsigned int)CHUNK_TYPES) {
+    char error_message[96];
+    const int n = snprintf(error_message, sizeof(error_message),
+                           "Unknown chunk at offset %6lu, length %6lu",
+                           (unsigned long)chunk_data->offset,
+                           (unsigned long)chunk_data->size);
+    if (n < 0) {
+      LOG_WARN("Unknown chunk.");
+    } else {
+      error_message[sizeof(error_message) - 1] = '\0';
+      LOG_WARN(error_message);
+    }
   } else {
     if (!webp_info->quiet) {
       char tag[4];
-      uint32_t fourcc = kWebPChunkTags[chunk_data->id];
+      uint32_t fourcc = kWebPChunkTags[id];
 #ifdef WORDS_BIGENDIAN
       fourcc = (fourcc >> 24) | ((fourcc >> 8) & 0xff00) |
                ((fourcc << 8) & 0xff0000) | (fourcc << 24);
 #endif
       memcpy(tag, &fourcc, sizeof(tag));
-      printf("Chunk %c%c%c%c at offset %6d, length %6d\n", tag[0], tag[1],
-             tag[2], tag[3], (int)chunk_data->offset, (int)chunk_data->size);
+      printf("Chunk %c%c%c%c at offset %6lu, length %6lu\n", tag[0], tag[1],
+             tag[2], tag[3], (unsigned long)chunk_data->offset,
+             (unsigned long)chunk_data->size);
     }
   }
   switch (id) {
@@ -1071,6 +1125,11 @@ static WebPInfoStatus AnalyzeWebP(WebPInfo* const webp_info,
   MemBuffer mem_buffer;
   WebPInfoStatus webp_info_status = WEBP_INFO_OK;
 
+  if (webp_info == NULL || webp_data == NULL ||
+      (webp_data->bytes == NULL && webp_data->size > 0)) {
+    return WEBP_INFO_INVALID_PARAM;
+  }
+
   InitMemBuffer(&mem_buffer, webp_data);
   webp_info_status = ParseRIFFHeader(webp_info, &mem_buffer);
   if (webp_info_status != WEBP_INFO_OK) goto Error;
@@ -1161,6 +1220,7 @@ int main(int argc, const char* argv[]) {
   for (; c < argc; ++c) {
     WebPData webp_data;
     const W_CHAR* in_file = NULL;
+    WebPDataInit(&webp_data);
     WebPInfoInit(&webp_info);
     webp_info.quiet = quiet;
     webp_info.show_diagnosis = show_diag;
@@ -1170,7 +1230,11 @@ int main(int argc, const char* argv[]) {
     if (in_file == NULL ||
         !ReadFileToWebPData((const char*)in_file, &webp_data)) {
       webp_info_status = WEBP_INFO_INVALID_COMMAND;
-      WFPRINTF(stderr, "Failed to open input file %s.\n", in_file);
+      if (in_file != NULL) {
+        WFPRINTF(stderr, "Failed to open input file %s.\n", in_file);
+      } else {
+        fprintf(stderr, "Failed to open input file.\n");
+      }
       continue;
     }
     if (!webp_info.quiet) WPRINTF("File: %s\n", in_file);

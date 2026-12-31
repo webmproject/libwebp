@@ -60,6 +60,13 @@ static void FreeFunc(png_structp png_ptr, png_voidp ptr) {
   free(ptr);
 }
 
+static int HexDigitToInt(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
 // Converts the NULL terminated 'hexstring' which contains 2-byte character
 // representations of hex values to raw data.
 // 'hexstring' may contain values consisting of [A-F][a-f][0-9] in pairs,
@@ -73,20 +80,24 @@ static uint8_t* HexStringToBytes(const char* hexstring,
                                  size_t expected_length) {
   const char* src = hexstring;
   size_t actual_length = 0;
-  uint8_t* const raw_data = (uint8_t*)malloc(expected_length);
+  uint8_t* raw_data;
   uint8_t* dst;
 
+  if (hexstring == NULL || expected_length == 0 ||
+      !ImgIoUtilCheckSizeArgumentsOverflow(expected_length, 1)) {
+    return NULL;
+  }
+  raw_data = (uint8_t*)malloc(expected_length);
   if (raw_data == NULL) return NULL;
 
   for (dst = raw_data; actual_length < expected_length && *src != '\0'; ++src) {
-    char* end;
-    char val[3];
+    int hi, lo;
     if (*src == '\n') continue;
-    val[0] = *src++;
-    val[1] = *src;
-    val[2] = '\0';
-    *dst++ = (uint8_t)strtol(val, &end, 16);
-    if (end != val + 2) break;
+    hi = HexDigitToInt(*src++);
+    if (hi < 0 || *src == '\0') break;
+    lo = HexDigitToInt(*src);
+    if (lo < 0) break;
+    *dst++ = (uint8_t)((hi << 4) | lo);
     ++actual_length;
   }
 
@@ -100,48 +111,93 @@ static uint8_t* HexStringToBytes(const char* hexstring,
 static int ProcessRawProfile(const char* profile, size_t profile_len,
                              MetadataPayload* const payload) {
   const char* src = profile;
-  char* end;
-  long expected_length;
+  const char* end;
+  const char* profile_end;
+  uint64_t parsed_length = 0;
+  int has_digits = 0;
+  size_t expected_length;
   size_t name_and_length_size, payload_size;
 
-  if (profile == NULL || profile_len == 0) return 0;
+  if (profile == NULL || profile_len == 0 || payload == NULL) return 0;
+  profile_end = profile + profile_len;
 
   // ImageMagick formats 'raw profiles' as
   // '\n<name>\n<length>(%8lu)\n<hex payload>\n'.
   if (*src != '\n') {
     fprintf(stderr, "Malformed raw profile, expected '\\n' got '\\x%.2X'\n",
-            *src);
+            (unsigned char)*src);
     return 0;
   }
   ++src;
-  // skip the profile name and extract the length.
-  while (*src != '\0' && *src++ != '\n') {
+  // Skip the profile name, staying strictly within [profile, profile_end).
+  while (src < profile_end && *src != '\0' && *src != '\n') {
+    ++src;
   }
-  // libpng guarantees 'profile' ends with '\0' so the loop above and strtol()
-  // below cannot read outside of the buffer.
-  expected_length = strtol(src, &end, 10);
-  if (*end != '\n') {
+  if (src >= profile_end || *src != '\n') {
+    fprintf(stderr, "Malformed raw profile, missing profile name newline\n");
+    return 0;
+  }
+  ++src;
+
+  // Extract the decimal length without reading past 'profile_end'.
+  while (src < profile_end && (*src == ' ' || *src == '\t')) {
+    ++src;
+  }
+  end = src;
+  while (end < profile_end && *end >= '0' && *end <= '9') {
+    has_digits = 1;
+    if (parsed_length <= (uint64_t)INT_MAX) {
+      parsed_length = parsed_length * 10 + (uint64_t)(*end - '0');
+    }
+    ++end;
+  }
+  if (end >= profile_end || *end != '\n') {
     fprintf(stderr, "Malformed raw profile, expected '\\n' got '\\x%.2X'\n",
-            *end);
+            (end < profile_end) ? (unsigned char)*end : 0u);
     return 0;
   }
   ++end;
-  if (expected_length <= 0 || expected_length > INT_MAX ||
-      (size_t)expected_length > profile_len / 2) {
-    fprintf(stderr, "Malformed raw profile, invalid length %ld\n",
-            expected_length);
+  if (!has_digits || parsed_length == 0 || parsed_length > (uint64_t)INT_MAX ||
+      parsed_length > (uint64_t)(profile_len / 2)) {
+    fprintf(stderr, "Malformed raw profile, invalid length\n");
     return 0;
   }
+  expected_length = (size_t)parsed_length;
 
   // 'end' now points to the profile payload.
   name_and_length_size = (size_t)(end - profile);
-  assert(name_and_length_size <= profile_len);
+  if (name_and_length_size > profile_len) {
+    return 0;
+  }
   payload_size = profile_len - name_and_length_size;
-  if ((size_t)expected_length * 2 - 1 > payload_size) {
+  if (expected_length > payload_size / 2) {
     fprintf(stderr,
             "Truncated raw profile, expected at least %zu hex chars, got %zu\n",
-            (size_t)expected_length * 2 - 1, payload_size);
+            expected_length * 2, payload_size);
     return 0;
+  }
+  // Verify 'expected_length' valid hex pairs exist strictly within
+  // [end, profile_end) so HexStringToBytes() never reads past profile_end.
+  {
+    size_t valid_bytes = 0;
+    const char* p = end;
+    while (valid_bytes < expected_length && p < profile_end) {
+      if (*p == '\n') {
+        ++p;
+        continue;
+      }
+      if (HexDigitToInt(*p) < 0 || p + 1 >= profile_end ||
+          HexDigitToInt(p[1]) < 0) {
+        return 0;
+      }
+      p += 2;
+      ++valid_bytes;
+    }
+    if (valid_bytes < expected_length) {
+      fprintf(stderr, "Truncated raw profile, expected %zu bytes, got %zu\n",
+              expected_length, valid_bytes);
+      return 0;
+    }
   }
   payload->bytes = HexStringToBytes(end, expected_length);
   if (payload->bytes == NULL) return 0;
@@ -187,8 +243,8 @@ static int ExtractMetadataFromPNG(png_structp png, png_infop const head_info,
     // Look for an 'eXIf' tag. Preference is given to this tag as it's newer
     // than the TextualData tags.
     {
-      png_bytep exif;
-      png_uint_32 len;
+      png_bytep exif = NULL;
+      png_uint_32 len = 0;
 
       if (png_get_eXIf_1(png, info, &len, &exif) == PNG_INFO_eXIf) {
         if (metadata->exif.bytes != NULL) {
@@ -201,8 +257,9 @@ static int ExtractMetadataFromPNG(png_structp png, png_infop const head_info,
 #endif  // PNG_eXIf_SUPPORTED
 
     // Look for EXIF / XMP metadata.
-    for (i = 0; i < num; ++i, ++text) {
+    for (i = 0; text != NULL && i < num; ++i, ++text) {
       int j;
+      if (text->key == NULL) continue;
       for (j = 0; kPNGMetadataMap[j].name != NULL; ++j) {
         if (!strcmp(text->key, kPNGMetadataMap[j].name)) {
           MetadataPayload* const payload =
@@ -236,14 +293,14 @@ static int ExtractMetadataFromPNG(png_structp png, png_infop const head_info,
 #ifdef PNG_iCCP_SUPPORTED
     // Look for an ICC profile.
     {
-      png_charp name;
-      int comp_type;
+      png_charp name = NULL;
+      int comp_type = 0;
 #if LOCAL_PNG_PREREQ(1, 5)
-      png_bytep profile;
+      png_bytep profile = NULL;
 #else
-      png_charp profile;
+      png_charp profile = NULL;
 #endif
-      png_uint_32 len;
+      png_uint_32 len = 0;
 
       if (png_get_iCCP(png, info, &name, &comp_type, &profile, &len) ==
           PNG_INFO_iCCP) {
@@ -267,11 +324,15 @@ typedef struct {
 
 static void ReadFunc(png_structp png_ptr, png_bytep data, png_size_t length) {
   PNGReadContext* const ctx = (PNGReadContext*)png_get_io_ptr(png_ptr);
-  if (ctx->data_size - ctx->offset < length) {
+  if (ctx == NULL || ctx->offset > ctx->data_size ||
+      ctx->data_size - ctx->offset < length ||
+      (length > 0 && (data == NULL || ctx->data == NULL))) {
     png_error(png_ptr, "ReadFunc: invalid read length (overflow)!");
   }
-  memcpy(data, ctx->data + ctx->offset, length);
-  ctx->offset += length;
+  if (length > 0) {
+    memcpy(data, ctx->data + ctx->offset, length);
+    ctx->offset += length;
+  }
 }
 
 static void PNGAPI error_function_silent(png_structp png,
@@ -347,8 +408,13 @@ static int ReadPNGInternal(const uint8_t* const data, size_t data_size,
   png_set_read_fn(png, &context, ReadFunc);
   png_read_info(png, info);
   if (!png_get_IHDR(png, info, &width, &height, &bit_depth, &color_type,
-                    &interlaced, NULL, NULL))
+                    &interlaced, NULL, NULL)) {
     goto Error;
+  }
+  if (width == 0 || height == 0 || width > (png_uint_32)INT_MAX ||
+      height > (png_uint_32)INT_MAX) {
+    goto Error;
+  }
 
   if (width_out != NULL) *width_out = (int)width;
   if (height_out != NULL) *height_out = (int)height;
@@ -388,6 +454,7 @@ static int ReadPNGInternal(const uint8_t* const data, size_t data_size,
   }
 
   num_passes = png_set_interlace_handling(png);
+  if (num_passes <= 0) goto Error;
   png_read_update_info(png, info);
 
   num_channels = png_get_channels(png, info);
@@ -395,18 +462,17 @@ static int ReadPNGInternal(const uint8_t* const data, size_t data_size,
     goto Error;
   }
   stride = (int64_t)num_channels * width * sizeof(*rgb);
-  if (stride != (int)stride ||
-      !ImgIoUtilCheckSizeArgumentsOverflow(stride, height)) {
+  if (stride <= 0 || stride != (int)stride ||
+      !ImgIoUtilCheckSizeArgumentsOverflow((uint64_t)stride, height)) {
     goto Error;
   }
 
   rgb = (uint8_t*)malloc((size_t)stride * height);
   if (rgb == NULL) goto Error;
   for (p = 0; p < num_passes; ++p) {
-    png_bytep row = rgb;
     for (y = 0; y < height; ++y) {
+      png_bytep row = rgb + (size_t)y * (size_t)stride;
       png_read_rows(png, &row, NULL, 1);
-      row += stride;
     }
   }
   png_read_end(png, end_info);

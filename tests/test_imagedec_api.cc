@@ -29,6 +29,7 @@
 #include "imageio/imageio_util.h"
 #include "imageio/metadata.h"
 #include "imageio/pnmdec.h"
+#include "imageio/wicdec.h"
 #include "src/webp/decode.h"
 #include "src/webp/encode.h"
 #include "src/webp/types.h"
@@ -454,6 +455,111 @@ TEST(ImageDecApi, ReadPNMHandlesHighBitHeaderBytesAndTruncation) {
   EXPECT_FALSE(ReadPNM(reinterpret_cast<const uint8_t*>(trunc_ppm.data()),
                        trunc_ppm.size(), &pic, /*keep_alpha=*/1,
                        /*metadata=*/nullptr));
+  WebPPictureFree(&pic);
+}
+
+TEST(ImageDecApi, ReadPNMRejectsIntegerOverflowAndMalformedHeaders) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  int width = 0, height = 0;
+
+  // Values >= 2^32 previously triggered sscanf("%d") signed-overflow UB and
+  // wrapped modulo 2^32 (e.g. 4294967297 -> 1) on LP64 platforms.
+  const std::vector<std::string> bad_pnms = {
+      "P5\n4294967297 1\n255\n\x80",
+      "P6\n1 4294967297\n255\n\x01\x02\x03",
+      "P5\n99999999999999999999 1\n255\n\x80",
+      "P4294967302\n1 1\n255\n\x01\x02\x03",
+      "P6\n1abc 1\n255\n\x01\x02\x03",
+      "P7\nWIDTH 4294967297\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n\x01\x02"
+      "\x03",
+      "P7\nWIDTH 1\nHEIGHT 4294967297\nDEPTH 3\nMAXVAL 255\nENDHDR\n\x01\x02"
+      "\x03",
+      "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4294967299\nMAXVAL 255\nENDHDR\n\x01\x02"
+      "\x03",
+      "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 4294967551\nENDHDR\n\x01\x02"
+      "\x03",
+      "P7\nWIDTH 1abc\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n\x01\x02\x03",
+      "P7\n" + std::string(1100, 'A') + "\nENDHDR\n",
+  };
+  for (const std::string& bad : bad_pnms) {
+    const uint8_t* const raw = reinterpret_cast<const uint8_t*>(bad.data());
+    EXPECT_FALSE(ReadPNM(raw, bad.size(), &pic, /*keep_alpha=*/1, nullptr))
+        << bad.substr(0, 64);
+    EXPECT_FALSE(ReadPnmDimensions(raw, bad.size(), &width, &height))
+        << bad.substr(0, 64);
+  }
+
+  EXPECT_FALSE(ReadPnmDimensions(nullptr, 16, &width, &height));
+  EXPECT_FALSE(ReadPnmDimensions(reinterpret_cast<const uint8_t*>("P6\n"), 0,
+                                 &width, &height));
+
+  // Valid P6 with inline comment on magic line and 16-bit RGBA PAM must pass.
+  static constexpr char kValidP6[] = "P6 #\n1 1\n255\n\x10\x20\x30";
+  const std::string valid_p6(kValidP6, sizeof(kValidP6) - 1);
+  ASSERT_TRUE(
+      ReadPnmDimensions(reinterpret_cast<const uint8_t*>(valid_p6.data()),
+                        valid_p6.size(), &width, &height));
+  EXPECT_EQ(width, 1);
+  EXPECT_EQ(height, 1);
+  ASSERT_TRUE(ReadPNM(reinterpret_cast<const uint8_t*>(valid_p6.data()),
+                      valid_p6.size(), &pic, /*keep_alpha=*/1, nullptr));
+  EXPECT_EQ(pic.width, 1);
+  EXPECT_EQ(pic.height, 1);
+  WebPPictureFree(&pic);
+
+  static constexpr char kValidPam16[] =
+      "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\n"
+      "TUPLTYPE RGB_ALPHA\nENDHDR\n\xff\xff\x00\x00\x80\x00\xff\xff";
+  const std::string valid_pam16(kValidPam16, sizeof(kValidPam16) - 1);
+  for (int keep_alpha : {0, 1}) {
+    ASSERT_TRUE(WebPPictureInit(&pic));
+    ASSERT_TRUE(ReadPNM(reinterpret_cast<const uint8_t*>(valid_pam16.data()),
+                        valid_pam16.size(), &pic, keep_alpha, nullptr));
+    EXPECT_EQ(pic.width, 1);
+    EXPECT_EQ(pic.height, 1);
+    WebPPictureFree(&pic);
+  }
+}
+
+TEST(ImageDecApi, ReadWICRejectsNullEmptyAndOversizedBmp) {
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+
+  EXPECT_FALSE(ReadWIC(nullptr, 0, &pic, /*keep_alpha=*/1, nullptr));
+  EXPECT_FALSE(ReadWIC(nullptr, 64, &pic, /*keep_alpha=*/1, nullptr));
+  const uint8_t dummy[16] = {0};
+  EXPECT_FALSE(ReadWIC(dummy, 0, &pic, /*keep_alpha=*/1, nullptr));
+  EXPECT_FALSE(
+      ReadWIC(dummy, sizeof(dummy), nullptr, /*keep_alpha=*/1, nullptr));
+
+  // Minimal 54-byte 32bpp BMP header claiming 32768 x 32768 pixels:
+  // stride = 131072, stride * height = 4 GiB (0x100000000), which previously
+  // truncated to 0 when cast to 32-bit UINT cbBufferSize in CopyPixels().
+  const uint8_t oversized_bmp[54] = {
+      'B',  'M',  0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36,
+      0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,
+      0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x0b, 0x00, 0x00, 0x13, 0x0b,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  EXPECT_FALSE(ReadWIC(oversized_bmp, sizeof(oversized_bmp), &pic,
+                       /*keep_alpha=*/1, nullptr));
+
+  // Valid 2x2 24bpp BMP (each row padded to 8 bytes -> 54 + 16 = 70 bytes).
+  const uint8_t valid_bmp[70] = {
+      'B',  'M',  0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00,
+      0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00,
+      0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+      0x00, 0x00, 0x13, 0x0b, 0x00, 0x00, 0x13, 0x0b, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00,
+      0x00, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
+  };
+  if (ReadWIC(valid_bmp, sizeof(valid_bmp), &pic, /*keep_alpha=*/1, nullptr)) {
+    EXPECT_EQ(pic.width, 2);
+    EXPECT_EQ(pic.height, 2);
+    EXPECT_EQ(pic.use_argb, 1);
+  }
   WebPPictureFree(&pic);
 }
 

@@ -448,6 +448,7 @@ if(WEBP_BUILD_EXTRAS AND WEBP_BUILD_CWEBP AND WEBP_BUILD_DWEBP)
 endif()
 
 if(WEBP_BUILD_WEBPINFO)
+  add_webp_gtest(test_webpinfo_unit exampleutil imageioutil)
   add_webp_sh_test(test_webpinfo SHARD_COUNT 10)
 endif()
 

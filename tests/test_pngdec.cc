@@ -131,6 +131,63 @@ TEST(PNGDec, ProcessRawProfileBounds) {
   EXPECT_EQ(0, ProcessRawProfile(kZeroProfile, strlen(kZeroProfile), &payload));
   const char kNegProfile[] = "\nexif\n      -2\naabb\n";
   EXPECT_EQ(0, ProcessRawProfile(kNegProfile, strlen(kNegProfile), &payload));
+
+  // Null payload / null profile must be rejected cleanly.
+  EXPECT_EQ(0, ProcessRawProfile(nullptr, 10, &payload));
+  EXPECT_EQ(0,
+            ProcessRawProfile(kValidProfile, strlen(kValidProfile), nullptr));
+
+  // Truncated profile_len smaller than header previously underflowed
+  // profile_len - name_and_length_size in release builds.
+  const char kShortProfile[] = "\nexif\n2\naabb\n";
+  for (size_t trunc_len = 0; trunc_len < 12; ++trunc_len) {
+    EXPECT_EQ(0, ProcessRawProfile(kShortProfile, trunc_len, &payload))
+        << "trunc_len=" << trunc_len;
+    EXPECT_EQ(nullptr, payload.bytes);
+  }
+
+  // Exact non-NUL-terminated buffer must succeed without reading past
+  // profile_len, and a newline-padded short buffer must fail cleanly.
+  const char kExactNoNul[12] = {'\n', 'e',  'x', 'i', 'f', '\n',
+                                '2',  '\n', 'a', 'a', 'b', 'b'};
+  EXPECT_EQ(1, ProcessRawProfile(kExactNoNul, sizeof(kExactNoNul), &payload));
+  ASSERT_NE(nullptr, payload.bytes);
+  EXPECT_EQ(2u, payload.size);
+  EXPECT_EQ(0xaa, payload.bytes[0]);
+  EXPECT_EQ(0xbb, payload.bytes[1]);
+  MetadataPayloadDelete(&payload);
+
+  const char kNewlinesNoNul[12] = {'\n', 'e',  'x',  'i',  'f',  '\n',
+                                   '2',  '\n', '\n', '\n', '\n', '\n'};
+  EXPECT_EQ(
+      0, ProcessRawProfile(kNewlinesNoNul, sizeof(kNewlinesNoNul), &payload));
+  EXPECT_EQ(nullptr, payload.bytes);
+
+  // Overflowing lengths, high-bit bytes, and whitespace/sign hex pairs.
+  const char kOverflowLen[] = "\nexif\n99999999999999999999\naabb\n";
+  EXPECT_EQ(0, ProcessRawProfile(kOverflowLen, strlen(kOverflowLen), &payload));
+  const char kHighBitStart[] =
+      "\x80"
+      "exif\n2\naabb\n";
+  EXPECT_EQ(0,
+            ProcessRawProfile(kHighBitStart, strlen(kHighBitStart), &payload));
+  const char kSpaceHex[] = "\nexif\n2\n 1+a\n";
+  EXPECT_EQ(0, ProcessRawProfile(kSpaceHex, strlen(kSpaceHex), &payload));
+  const char kSignHex[] = "\nexif\n2\n-1aa\n";
+  EXPECT_EQ(0, ProcessRawProfile(kSignHex, strlen(kSignHex), &payload));
+}
+
+TEST(PNGDec, HexStringToBytes_RejectsWhitespaceSignNullAndZero) {
+  EXPECT_EQ(nullptr, HexStringToBytes(nullptr, 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("aabb", 0));
+  EXPECT_EQ(nullptr, HexStringToBytes(" 1", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("\t1", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("\r1", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("+1", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("-1", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("1 ", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("a\nb", 1));
+  EXPECT_EQ(nullptr, HexStringToBytes("aabb", static_cast<size_t>(-1)));
 }
 
 TEST(PNGDec, MetadataExtraction) {

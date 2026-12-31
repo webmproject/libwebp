@@ -16,6 +16,7 @@
 #endif
 
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -87,7 +88,7 @@ static HRESULT CreateMemoryStream(const uint8_t* data, size_t data_size,
   HRESULT hr = S_OK;
   HGLOBAL image;
   void* image_mem;
-  if (data == NULL || data_size == 0) return E_FAIL;
+  if (data == NULL || data_size == 0 || stream == NULL) return E_FAIL;
   image = GlobalAlloc(GMEM_MOVEABLE, data_size);
   if (image == NULL) return E_OUTOFMEMORY;
   image_mem = GlobalLock(image);
@@ -104,6 +105,7 @@ static HRESULT CreateMemoryStream(const uint8_t* data, size_t data_size,
 
 static HRESULT OpenInputStream(const char* filename, IStream** stream) {
   HRESULT hr = S_OK;
+  if (filename == NULL || stream == NULL) return E_FAIL;
   if (!WSTRCMP(filename, "-")) {
     const uint8_t* data = NULL;
     size_t data_size = 0;
@@ -135,8 +137,10 @@ static HRESULT ExtractICCP(IWICImagingFactory* const factory,
                            IWICBitmapFrameDecode* const frame,
                            MetadataPayload* const iccp) {
   HRESULT hr = S_OK;
-  UINT i, count;
+  UINT i, count = 0;
   IWICColorContext** color_contexts;
+
+  if (factory == NULL || frame == NULL || iccp == NULL) return E_INVALIDARG;
 
   IFS(IWICBitmapFrameDecode_GetColorContexts(frame, 0, NULL, &count));
   if (FAILED(hr) || count == 0) {
@@ -151,18 +155,24 @@ static HRESULT ExtractICCP(IWICImagingFactory* const factory,
   }
 
   if (SUCCEEDED(hr)) {
-    UINT num_color_contexts;
+    UINT num_color_contexts = 0;
     IFS(IWICBitmapFrameDecode_GetColorContexts(frame, count, color_contexts,
                                                &num_color_contexts));
-    assert(FAILED(hr) || num_color_contexts <= count);
+    if (SUCCEEDED(hr) && num_color_contexts > count) {
+      hr = E_FAIL;
+    }
     for (i = 0; SUCCEEDED(hr) && i < num_color_contexts; ++i) {
-      WICColorContextType type;
+      WICColorContextType type = WICColorContextUninitialized;
       IFS(IWICColorContext_GetType(color_contexts[i], &type));
       if (SUCCEEDED(hr) && type == WICColorContextProfile) {
-        UINT size;
+        UINT size = 0;
         IFS(IWICColorContext_GetProfileBytes(color_contexts[i], 0, NULL,
                                              &size));
         if (SUCCEEDED(hr) && size > 0) {
+          if (!ImgIoUtilCheckSizeArgumentsOverflow(size, 1)) {
+            hr = E_OUTOFMEMORY;
+            break;
+          }
           iccp->bytes = (uint8_t*)malloc(size);
           if (iccp->bytes == NULL) {
             hr = E_OUTOFMEMORY;
@@ -174,6 +184,10 @@ static HRESULT ExtractICCP(IWICImagingFactory* const factory,
           if (SUCCEEDED(hr) && size != iccp->size) {
             fprintf(stderr, "Warning! ICC profile size (%u) != expected (%u)\n",
                     size, (uint32_t)iccp->size);
+            if (size == 0 || size > iccp->size) {
+              hr = E_FAIL;
+              break;
+            }
             iccp->size = size;
           }
           break;
@@ -247,6 +261,31 @@ static int HasAlpha(IWICImagingFactory* const factory,
   return has_alpha;
 }
 
+// Validates image dimensions and computes a byte stride and 32-bit
+// CopyPixels() buffer size without integer overflow or truncation.
+static int CheckWICBufferSize(UINT width, UINT height, int bytes_per_pixel,
+                              uint64_t* const stride_out,
+                              UINT* const buffer_size_out) {
+  uint64_t stride;
+  uint64_t buffer_size;
+  if (width == 0 || height == 0 || width > (UINT)INT_MAX ||
+      height > (UINT)INT_MAX || bytes_per_pixel <= 0) {
+    return 0;
+  }
+  stride = (uint64_t)bytes_per_pixel * (uint64_t)width;
+  if (stride > (uint64_t)INT_MAX ||
+      !ImgIoUtilCheckSizeArgumentsOverflow(stride, height)) {
+    return 0;
+  }
+  buffer_size = stride * (uint64_t)height;
+  if (buffer_size > (uint64_t)UINT_MAX) {
+    return 0;
+  }
+  if (stride_out != NULL) *stride_out = stride;
+  if (buffer_size_out != NULL) *buffer_size_out = (UINT)buffer_size;
+  return 1;
+}
+
 static int ReadPictureWithWICImpl(const char* const filename,
                                   const uint8_t* const data, size_t data_size,
                                   WebPPicture* const pic, int keep_alpha,
@@ -283,9 +322,12 @@ static int ReadPictureWithWICImpl(const char* const filename,
       &GUID_ContainerFormatBmp, &GUID_ContainerFormatPng,
       &GUID_ContainerFormatTiff, &GUID_ContainerFormatWebp_, NULL};
   int has_alpha = 0;
-  int64_t stride;
+  uint64_t stride = 0;
+  UINT buffer_size = 0;
 
-  if ((filename == NULL && data == NULL) || pic == NULL) return 0;
+  if ((filename == NULL && (data == NULL || data_size == 0)) || pic == NULL) {
+    return 0;
+  }
 
   IFS(CoInitialize(NULL));
   IFS(CoCreateInstance(
@@ -335,14 +377,14 @@ static int ReadPictureWithWICImpl(const char* const filename,
   IFS(IWICImagingFactory_CreateFormatConverter(factory, &converter));
 
   for (importer = has_alpha ? kAlphaFormatImporters : kNonAlphaFormatImporters;
-       hr == S_OK && importer->import != NULL; ++importer) {
-    BOOL can_convert;
+       SUCCEEDED(hr) && importer->import != NULL; ++importer) {
+    BOOL can_convert = FALSE;
     const HRESULT cchr = IWICFormatConverter_CanConvert(
         converter, MAKE_REFGUID(src_pixel_format),
         MAKE_REFGUID(*importer->pixel_format), &can_convert);
     if (SUCCEEDED(cchr) && can_convert) break;
   }
-  if (importer->import == NULL) hr = E_FAIL;
+  if (SUCCEEDED(hr) && importer->import == NULL) hr = E_FAIL;
 
   IFS(IWICFormatConverter_Initialize(
       converter, (IWICBitmapSource*)frame, importer->pixel_format,
@@ -350,24 +392,24 @@ static int ReadPictureWithWICImpl(const char* const filename,
 
   // Decode.
   IFS(IWICFormatConverter_GetSize(converter, &width, &height));
-  stride = (int64_t)importer->bytes_per_pixel * width * sizeof(*rgb);
-  if (stride != (int)stride ||
-      !ImgIoUtilCheckSizeArgumentsOverflow(stride, height)) {
+  if (SUCCEEDED(hr) &&
+      !CheckWICBufferSize(width, height, importer->bytes_per_pixel, &stride,
+                          &buffer_size)) {
     hr = E_FAIL;
   }
 
   if (SUCCEEDED(hr)) {
-    rgb = (BYTE*)malloc((size_t)stride * height);
+    rgb = (BYTE*)malloc(buffer_size);
     if (rgb == NULL) hr = E_OUTOFMEMORY;
   }
-  IFS(IWICFormatConverter_CopyPixels(converter, NULL, (UINT)stride,
-                                     (UINT)stride * height, rgb));
+  IFS(IWICFormatConverter_CopyPixels(converter, NULL, (UINT)stride, buffer_size,
+                                     rgb));
 
   // WebP conversion.
   if (SUCCEEDED(hr)) {
     int ok;
-    pic->width = width;
-    pic->height = height;
+    pic->width = (int)width;
+    pic->height = (int)height;
     pic->use_argb = 1;  // For WIC, we always force to argb
     ok = importer->import(pic, rgb, (int)stride);
     if (!ok) hr = E_FAIL;
