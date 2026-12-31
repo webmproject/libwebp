@@ -83,11 +83,11 @@ struct WebPAnimEncoder {
   // Used when encoding a subframe to remember the pixels that may change when
   // decoding that frame (0 means the pixel is explicitly encoded, 1 means
   // carrying over the pixel value of the previous frame).
-  uint8_t* candidate_carryover_mask;
+  uint8_t* WEBP_INDEXABLE candidate_carryover_mask;
   // True if at least one pixel is carried over by the best candidate subframe.
   int best_candidate_carries_over;
   // Same as candidate_carryover_mask but for the best candidate subframe.
-  uint8_t* best_candidate_carryover_mask;
+  uint8_t* WEBP_INDEXABLE best_candidate_carryover_mask;
 
   // Encoded data.
   EncodedFrame* encoded_frames;  // Array of encoded frames.
@@ -344,9 +344,10 @@ Err:
 // Release the data contained by 'encoded_frame'.
 static void FrameRelease(EncodedFrame* const encoded_frame) {
   if (encoded_frame != NULL) {
+    const EncodedFrame empty = {0};
     WebPDataClear(&encoded_frame->sub_frame.bitstream);
     WebPDataClear(&encoded_frame->key_frame.bitstream);
-    WEBP_UNSAFE_MEMSET(encoded_frame, 0, sizeof(*encoded_frame));
+    *encoded_frame = empty;
   }
 }
 
@@ -890,10 +891,11 @@ static WebPEncodingError EncodeCandidate(WebPPicture* const sub_frame,
                                          const WebPConfig* const encoder_config,
                                          int use_blending,
                                          Candidate* const candidate) {
+  const Candidate empty = {0};
   WebPConfig config = *encoder_config;
   WebPEncodingError error_code = VP8_ENC_OK;
   assert(candidate != NULL);
-  WEBP_UNSAFE_MEMSET(candidate, 0, sizeof(*candidate));
+  *candidate = empty;
 
   // Set frame rect and info.
   candidate->rect = *rect;
@@ -1025,7 +1027,8 @@ static void PickBestCandidate(WebPAnimEncoder* const enc,
         //       and current original input frames) to not break everything.
         // Save candidate_carryover_mask as best_candidate_carryover_mask by
         // swapping the two buffers.
-        uint8_t* const tmp_carryover_mask = enc->best_candidate_carryover_mask;
+        uint8_t* WEBP_INDEXABLE const tmp_carryover_mask =
+            enc->best_candidate_carryover_mask;
         enc->best_candidate_carryover_mask = enc->candidate_carryover_mask;
         enc->candidate_carryover_mask = tmp_carryover_mask;
       }
@@ -1092,8 +1095,7 @@ static WebPEncodingError GenerateCandidates(
     if (use_blending_ll) {
       // Reset the whole carryover mask to "all pixels are explicitly encoded in
       // this current frame".
-      WEBP_UNSAFE_MEMSET(enc->candidate_carryover_mask, 0,
-                         RectArea(&params->rect_ll));
+      memset(enc->candidate_carryover_mask, 0, RectArea(&params->rect_ll));
       enc->curr_canvas_copy_modified =
           IncreaseTransparency(canvas_carryover, &params->rect_ll, curr_canvas,
                                enc->candidate_carryover_mask);
@@ -1113,8 +1115,7 @@ static WebPEncodingError GenerateCandidates(
     if (use_blending_lossy) {
       // Reset the whole carryover mask to "all pixels are explicitly encoded in
       // this current frame".
-      WEBP_UNSAFE_MEMSET(enc->candidate_carryover_mask, 0,
-                         RectArea(&params->rect_lossy));
+      memset(enc->candidate_carryover_mask, 0, RectArea(&params->rect_lossy));
       enc->curr_canvas_copy_modified = FlattenSimilarBlocks(
           canvas_carryover, &params->rect_lossy, curr_canvas,
           config_lossy->quality, enc->candidate_carryover_mask);
@@ -1793,9 +1794,7 @@ int WebPAnimEncoderAdd(WebPAnimEncoder* enc, WebPPicture* frame, int timestamp,
 WEBP_NODISCARD static int DecodeFrameOntoCanvas(
     const WebPMuxFrameInfo* const frame, WebPPicture* const canvas) {
   const WebPData* const image = &frame->bitstream;
-  const uint8_t* WEBP_BIDI_INDEXABLE const bounded_bytes =
-      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, image->bytes,
-                                       image->size);
+  const uint8_t* WEBP_BIDI_INDEXABLE const bounded_bytes = image->bytes;
   WebPPicture sub_image;
   WebPDecoderConfig config;
   if (!WebPInitDecoderConfig(&config)) {
