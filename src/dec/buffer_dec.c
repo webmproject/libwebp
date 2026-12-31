@@ -13,7 +13,6 @@
 
 #include <assert.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "src/dec/vp8i_dec.h"
 #include "src/dec/webpi_dec.h"
@@ -77,6 +76,7 @@ static VP8StatusCode AllocateBuffer(WebPDecBuffer* const buffer) {
   }
 
   if (buffer->is_external_memory <= 0) {
+    const WebPYUVABuffer empty = {0};
     uint8_t* output;
     int uv_stride = 0, a_stride = 0;
     uint64_t uv_size = 0, a_size = 0, total_size;
@@ -87,7 +87,8 @@ static VP8StatusCode AllocateBuffer(WebPDecBuffer* const buffer) {
 
     WebPSafeFree(buffer->private_memory);
     buffer->private_memory = NULL;
-    WEBP_UNSAFE_MEMSET(&buffer->u, 0, sizeof(buffer->u));
+    // YUVA is the largest member of the union: this clears RGBA as well.
+    buffer->u.YUVA = empty;
 
     if ((uint64_t)w * kModeBpp[mode] >= (1ull << 31)) {
       return VP8_STATUS_INVALID_PARAM;
@@ -212,11 +213,14 @@ VP8StatusCode WebPAllocateDecBuffer(int width, int height,
 // constructors / destructors
 
 int WebPInitDecBufferInternal(WebPDecBuffer* buffer, int version) {
+  // Keep this 'static': for automatic variables, {0} may only clear the first
+  // member of the union 'u' (e.g., with GCC 15).
+  static const WebPDecBuffer empty = {0};
   if (WEBP_ABI_IS_INCOMPATIBLE(version, WEBP_DECODER_ABI_VERSION)) {
     return 0;  // version mismatch
   }
   if (buffer == NULL) return 0;
-  WEBP_UNSAFE_MEMSET(buffer, 0, sizeof(*buffer));
+  *buffer = empty;
   return 1;
 }
 
