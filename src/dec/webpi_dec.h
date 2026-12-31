@@ -38,9 +38,14 @@ typedef int (*OutputRowFunc)(WebPDecParams* const p, int y_pos,
                              int max_out_lines);
 
 struct WebPDecParams {
-  WebPDecBuffer* output;           // output buffer.
-  uint8_t *tmp_y, *tmp_u, *tmp_v;  // cache for the fancy upsampler
-                                   // or used for tmp rescaling
+  WebPDecBuffer* output;  // output buffer.
+  // cache for the fancy upsampler (or used for tmp rescaling): tmp_y
+  // (mb_w), tmp_u and tmp_v ((mb_w + 1) / 2 each), carved from 'memory'
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(tmp_y_size) tmp_y;
+  size_t tmp_y_size;
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(tmp_uv_size) tmp_u;
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(tmp_uv_size) tmp_v;
+  size_t tmp_uv_size;
 
   int last_y;  // coordinate of the line that was last output
   const WebPDecoderOptions* options;  // if not NULL, use alt decoding features

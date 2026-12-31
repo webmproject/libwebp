@@ -102,9 +102,17 @@ static int EmitFancyRGB(const VP8Io* const io, WebPDecParams* const p) {
   cur_y += io->y_stride;
   if (io->crop_top + y_end < io->crop_bottom) {
     // Save the unfinished samples for next call (as we're not done yet).
-    WEBP_UNSAFE_MEMCPY(p->tmp_y, cur_y, mb_w * sizeof(*p->tmp_y));
-    WEBP_UNSAFE_MEMCPY(p->tmp_u, cur_u, uv_w * sizeof(*p->tmp_u));
-    WEBP_UNSAFE_MEMCPY(p->tmp_v, cur_v, uv_w * sizeof(*p->tmp_v));
+    // 'cur_y', 'cur_u' and 'cur_v' come from the unbounded 'io' rows; forge
+    // each source with the length of the copy so the destination is checked.
+    memcpy(p->tmp_y,
+           WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, cur_y, mb_w),
+           mb_w * sizeof(*p->tmp_y));
+    memcpy(p->tmp_u,
+           WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, cur_u, uv_w),
+           uv_w * sizeof(*p->tmp_u));
+    memcpy(p->tmp_v,
+           WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, cur_v, uv_w),
+           uv_w * sizeof(*p->tmp_v));
     // The fancy upsampler leaves a row unfinished behind
     // (except for the very last row)
     num_lines_out--;
@@ -645,14 +653,21 @@ WEBP_NODISCARD static int CustomSetup(VP8Io* io) {
       if (io->fancy_upsampling) {
 #ifdef FANCY_UPSAMPLING
         const int uv_width = (io->mb_w + 1) >> 1;
+        uint8_t* tmp;
         p->memory = WebPSafeMalloc(1ULL, (size_t)(io->mb_w + 2 * uv_width));
         if (p->memory == NULL) {
           p->status = VP8_STATUS_OUT_OF_MEMORY;
           return 0;  // memory error.
         }
-        p->tmp_y = (uint8_t*)p->memory;
-        p->tmp_u = p->tmp_y + io->mb_w;
-        p->tmp_v = p->tmp_u + uv_width;
+        tmp = (uint8_t*)p->memory;
+        // 'memory' holds mb_w + 2 * uv_width bytes, allocated just above.
+        p->tmp_y_size = io->mb_w;
+        p->tmp_y = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, tmp, io->mb_w);
+        p->tmp_uv_size = uv_width;
+        p->tmp_u = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, tmp + io->mb_w,
+                                                    uv_width);
+        p->tmp_v = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
+            uint8_t*, tmp + io->mb_w + uv_width, uv_width);
         p->emit = EmitFancyRGB;
         WebPInitUpsamplers();
 #endif
