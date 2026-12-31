@@ -61,7 +61,8 @@ typedef struct {
   size_t start;        // start location of the data to be decoded
   size_t end;          // end location
   size_t buf_size;     // size of the allocated buffer
-  uint8_t* buf;        // We don't own this buffer in case WebPIUpdate()
+  // We don't own this buffer in case WebPIUpdate() is used.
+  uint8_t* WEBP_COUNTED_BY_OR_NULL(buf_size) buf;
 
   size_t part0_size;         // size of partition #0
   const uint8_t* part0_buf;  // buffer to store partition #0
@@ -151,7 +152,7 @@ static int NeedCompressedAlpha(const WebPIDecoder* const idec) {
 static void SaveInputPositions(WebPIDecoder* const idec) {
   InputPositions* const pos = &idec->positions;
   const MemBuffer* const mem = &idec->mem;
-  WEBP_UNSAFE_MEMSET(pos, 0, sizeof(*pos));
+  memset(&idec->positions, 0, sizeof(idec->positions));
   if (idec->dec != NULL && !idec->is_lossless && mem->buf != NULL) {
     const VP8Decoder* const dec = (const VP8Decoder*)idec->dec;
     uint32_t p;
@@ -190,10 +191,9 @@ static void RebaseBitReader(VP8BitReader* const br,
 // buffer is not accessed.
 static void DoRemap(WebPIDecoder* const idec, int rebind, size_t shift) {
   MemBuffer* const mem = &idec->mem;
-  const uint8_t* const new_base = mem->buf + mem->start;
+  const uint8_t* WEBP_BIDI_INDEXABLE const bounded_buf = mem->buf;
+  const uint8_t* WEBP_BIDI_INDEXABLE const new_base = bounded_buf + mem->start;
   const InputPositions* const pos = &idec->positions;
-  const uint8_t* WEBP_BIDI_INDEXABLE const bounded_buf =
-      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, mem->buf, mem->buf_size);
   // note: for VP8, setting up idec->io is only really needed at the beginning
   // of the decoding, till partition #0 is complete.
   idec->io.data = new_base;
@@ -245,13 +245,11 @@ static void DoRemap(WebPIDecoder* const idec, int rebind, size_t shift) {
           if (alph_dec->method == ALPHA_LOSSLESS_COMPRESSION) {
             VP8LDecoder* const alph_vp8l_dec = alph_dec->vp8l_dec;
             size_t data_size;
-            const uint8_t* WEBP_BIDI_INDEXABLE bounded_alpha_data;
 
             assert(dec->alpha_data_size >= ALPHA_HEADER_LEN);
             data_size = dec->alpha_data_size - ALPHA_HEADER_LEN;
-            bounded_alpha_data = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-                const uint8_t*, dec->alpha_data + ALPHA_HEADER_LEN, data_size);
-            VP8LBitReaderSetBuffer(&alph_vp8l_dec->br, bounded_alpha_data,
+            VP8LBitReaderSetBuffer(&alph_vp8l_dec->br,
+                                   dec->alpha_data + ALPHA_HEADER_LEN,
                                    data_size);
           } else {  // alph_dec->method == ALPHA_NO_COMPRESSION
             // Nothing special to do in this case.
@@ -261,9 +259,7 @@ static void DoRemap(WebPIDecoder* const idec, int rebind, size_t shift) {
     } else {  // Resize lossless bitreader
       VP8LDecoder* const dec = (VP8LDecoder*)idec->dec;
       const size_t data_size = MemDataSize(mem);
-      const uint8_t* WEBP_BIDI_INDEXABLE const bounded_new_base =
-          WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, new_base, data_size);
-      VP8LBitReaderSetBuffer(&dec->br, bounded_new_base, data_size);
+      VP8LBitReaderSetBuffer(&dec->br, new_base, data_size);
     }
   }
 }
@@ -303,12 +299,15 @@ WEBP_NODISCARD static int AppendToMemBuffer(WebPIDecoder* const idec,
     const size_t current_size = MemDataSize(mem) + new_mem_start;
     const uint64_t new_size = (uint64_t)current_size + data_size;
     const uint64_t extra_size = (new_size + CHUNK_SIZE - 1) & ~(CHUNK_SIZE - 1);
-    uint8_t* const new_buf =
-        (uint8_t*)WebPSafeMalloc(extra_size, sizeof(*new_buf));
-    if (new_buf == NULL) return 0;
-    if (old_base != NULL) {
+    uint8_t* const raw_buf =
+        (uint8_t*)WebPSafeMalloc(extra_size, sizeof(*raw_buf));
+    uint8_t* WEBP_BIDI_INDEXABLE new_buf;
+    if (raw_buf == NULL) return 0;
+    new_buf =
+        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, raw_buf, (size_t)extra_size);
+    if (old_base != NULL && mem->buf != NULL) {
       shift = (size_t)(old_base - mem->buf);
-      WEBP_UNSAFE_MEMCPY(new_buf, old_base, current_size);
+      memcpy(new_buf, mem->buf + shift, current_size);
     }
     WebPSafeFree(mem->buf);
     mem->buf = new_buf;
@@ -320,7 +319,9 @@ WEBP_NODISCARD static int AppendToMemBuffer(WebPIDecoder* const idec,
 
   assert(mem->buf != NULL);
   if (data_size > 0) {
-    WEBP_UNSAFE_MEMCPY(mem->buf + mem->end, data, data_size);
+    const uint8_t* WEBP_BIDI_INDEXABLE const bounded_data =
+        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, data, data_size);
+    memcpy(mem->buf + mem->end, bounded_data, data_size);
     mem->end += data_size;
   }
   assert(mem->end <= mem->buf_size);
@@ -339,7 +340,6 @@ WEBP_NODISCARD static int RemapMemBuffer(WebPIDecoder* const idec,
 
   if (data_size < mem->buf_size) return 0;  // can't remap to a shorter buffer!
 
-  mem->buf = (uint8_t*)data;
   if (idec->state != STATE_WEBP_HEADER &&
       idec->chunk_size != CHUNK_SIZE_UNKNOWN) {
     size_t added = data_size - mem->buf_size;
@@ -351,6 +351,8 @@ WEBP_NODISCARD static int RemapMemBuffer(WebPIDecoder* const idec,
   } else {
     mem->end = data_size;
   }
+  mem->buf =
+      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, (uint8_t*)data, data_size);
   mem->buf_size = data_size;
 
   // 'data' holds the same bytes at the same positions as the previous buffer.
@@ -370,6 +372,8 @@ static void ClearMemBuffer(MemBuffer* const mem) {
   assert(mem);
   if (mem->mode == MEM_MODE_APPEND) {
     WebPSafeFree(mem->buf);
+    mem->buf = NULL;
+    mem->buf_size = 0;
     WebPSafeFree((void*)mem->part0_buf);
   }
 }
@@ -601,13 +605,17 @@ static VP8StatusCode CopyParts0Data(WebPIDecoder* const idec) {
     // We copy and grab ownership of the partition #0 data. Note that
     // part_size can be 0 when the remaining bits of partition #0 have already
     // been prefetched into br->value during VP8GetHeaders().
-    uint8_t* WEBP_BIDI_INDEXABLE const part0_buf =
-        (uint8_t*)WebPSafeMalloc(1ULL, (part_size > 0) ? part_size : 1);
-    if (part0_buf == NULL) {
+    const size_t alloc_size = (part_size > 0) ? part_size : 1;
+    uint8_t* const raw_buf = (uint8_t*)WebPSafeMalloc(1ULL, alloc_size);
+    uint8_t* WEBP_BIDI_INDEXABLE part0_buf;
+    if (raw_buf == NULL) {
       return VP8_STATUS_OUT_OF_MEMORY;
     }
+    part0_buf = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(uint8_t*, raw_buf, alloc_size);
     if (part_size > 0) {
-      WEBP_UNSAFE_MEMCPY(part0_buf, br->buf, part_size);
+      const uint8_t* WEBP_BIDI_INDEXABLE const bounded_br =
+          WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const uint8_t*, br->buf, part_size);
+      memcpy(part0_buf, bounded_br, part_size);
     }
     mem->part0_buf = part0_buf;
     VP8BitReaderSetBuffer(br, part0_buf, part_size);
