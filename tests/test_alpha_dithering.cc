@@ -62,6 +62,8 @@ TEST(TestAlphaDithering, TestCropLeft) {
   WebPConfig enc_config;
   ASSERT_TRUE(WebPConfigInit(&enc_config));
   enc_config.exact = 1;
+  // Alpha dithering only applies to files with reduced alpha levels.
+  enc_config.alpha_quality = 50;
   WebPPicture pic;
   ASSERT_TRUE(WebPPictureInit(&pic));
   WebPMemoryWriter writer;
