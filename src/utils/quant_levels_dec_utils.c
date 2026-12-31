@@ -262,7 +262,7 @@ WEBP_NODISCARD static int InitParams(
   p->cur = p->start;
   p->end = p->start + R * width;
   p->top = p->end - width;
-  WEBP_UNSAFE_MEMSET(p->top, 0, width * sizeof(*p->top));
+  memset(p->top, 0, width * sizeof(*p->top));
   mem += size_scratch_m;
 
   assert(WEBP_IS_ALIGNED(mem, uint16_t));
@@ -296,8 +296,7 @@ int WebPDequantizeLevels(uint8_t* WEBP_SIZED_BY((size_t)stride*(height - 1) +
   if (2 * radius + 1 > height) radius = (height - 1) >> 1;
 
   if (radius > 0) {
-    SmoothParams p;
-    WEBP_UNSAFE_MEMSET(&p, 0, sizeof(p));
+    SmoothParams p = {0};
     if (!InitParams(data, width, height, stride, radius, &p)) return 0;
     if (p.num_levels > 2) {
       for (; p.row < p.height; ++p.row) {
