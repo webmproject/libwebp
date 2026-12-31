@@ -50,9 +50,20 @@ typedef struct {  // struct for organizing convergence in either size or PSNR
   int do_size_search;
 } PassStats;
 
-static int InitPassStats(const VP8Encoder* const enc, PassStats* const s) {
+// Returns the size to reach for everything but the alpha data, which is already
+// compressed at this point.
+static double GetTargetSize(const VP8Encoder* const enc) {
   const uint64_t target_size = (uint64_t)enc->config->target_size;
-  const int do_size_search = (target_size != 0);
+  uint64_t alpha_size = 0;
+  if (enc->has_alpha) {
+    alpha_size = CHUNK_HEADER_SIZE + VP8X_CHUNK_SIZE + CHUNK_HEADER_SIZE +
+                 enc->alpha_data_size;
+  }
+  return (target_size > alpha_size) ? (double)(target_size - alpha_size) : 1.;
+}
+
+static int InitPassStats(const VP8Encoder* const enc, PassStats* const s) {
+  const int do_size_search = (enc->config->target_size != 0);
   const float target_PSNR = enc->config->target_PSNR;
 
   s->is_first = 1;
@@ -60,7 +71,7 @@ static int InitPassStats(const VP8Encoder* const enc, PassStats* const s) {
   s->qmin = 1.f * enc->config->qmin;
   s->qmax = 1.f * enc->config->qmax;
   s->q = s->last_q = Clamp(enc->config->quality, s->qmin, s->qmax);
-  s->target = do_size_search       ? (double)target_size
+  s->target = do_size_search       ? GetTargetSize(enc)
               : (target_PSNR > 0.) ? target_PSNR
                                    : 40.;  // default, just in case
   s->value = s->last_value = 0.;

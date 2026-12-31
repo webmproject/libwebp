@@ -421,6 +421,10 @@ int VP8EncStartAlpha(VP8Encoder* const enc) {
         return WebPEncodingSetError(enc->pic, VP8_ENC_ERROR_OUT_OF_MEMORY);
       }
       WebPGetWorkerInterface()->Launch(worker);
+      if (enc->config->target_size > 0) {
+        // The size of the alpha data is needed to reach the target size.
+        return WebPGetWorkerInterface()->Sync(worker);
+      }
       return 1;
     } else {
       return CompressAlphaJob(enc, NULL);  // just do the job right away

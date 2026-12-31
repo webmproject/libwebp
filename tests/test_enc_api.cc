@@ -1353,6 +1353,58 @@ void AbortEncodeTest(const WebPPicture& pic, bool lossless) {
   WebPPictureFree(&picture);
 }
 
+// The target size is for the whole file, alpha included.
+TEST(WebPEnc, TestTargetSizeCountsAlpha) {
+  const int kSize = 256;
+  WebPPicture picture;
+  ASSERT_TRUE(WebPPictureInit(&picture));
+  picture.width = kSize;
+  picture.height = kSize;
+  picture.use_argb = 1;
+  ASSERT_TRUE(WebPPictureAlloc(&picture));
+  uint32_t seed = 1;
+  for (int y = 0; y < kSize; ++y) {
+    for (int x = 0; x < kSize; ++x) {
+      seed = seed * 1103515245u + 12345u;
+      const uint32_t noise = seed >> 16;
+      const uint32_t a = (x + y) / 4 + (noise & 15);
+      const uint32_t r = x / 2 + ((noise >> 4) & 63);
+      const uint32_t g = y / 2 + ((noise >> 6) & 63);
+      const uint32_t b = (x + y) / 4 + ((noise >> 8) & 63);
+      picture.argb[y * picture.argb_stride + x] =
+          (a << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+
+  WebPConfig config;
+  ASSERT_TRUE(WebPConfigInit(&config));
+  config.pass = 10;
+  for (int target_size : {50000, 60000}) {
+    for (int method : {2, 4}) {
+      for (int thread_level : {0, 1}) {
+        SCOPED_TRACE(testing::Message()
+                     << "target_size: " << target_size << " method: " << method
+                     << " thread_level: " << thread_level);
+        config.target_size = target_size;
+        config.method = method;
+        config.thread_level = thread_level;
+        WebPMemoryWriter writer;
+        WebPMemoryWriterInit(&writer);
+        picture.writer = WebPMemoryWrite;
+        picture.custom_ptr = &writer;
+        WebPPicture copy;
+        ASSERT_TRUE(WebPPictureCopy(&picture, &copy));
+        EXPECT_TRUE(WebPEncode(&config, &copy));
+        EXPECT_NEAR(static_cast<double>(writer.size), target_size,
+                    target_size * 0.05);
+        WebPPictureFree(&copy);
+        WebPMemoryWriterClear(&writer);
+      }
+    }
+  }
+  WebPPictureFree(&picture);
+}
+
 struct DecodedImage {
   int width = 0;
   int height = 0;
