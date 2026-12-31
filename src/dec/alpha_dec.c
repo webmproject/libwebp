@@ -273,13 +273,9 @@ WEBP_NODISCARD const uint8_t* VP8DecompressAlphaRows(VP8Decoder* const dec,
       ALPHDelete(dec->alph_dec);
       dec->alph_dec = NULL;
       if (dec->alpha_dithering > 0) {
-        uint8_t* const alpha =
+        uint8_t* WEBP_BIDI_INDEXABLE const alpha =
             dec->alpha_plane + (ptrdiff_t)io->crop_top * width + io->crop_left;
-        uint8_t* WEBP_BIDI_INDEXABLE const bounded_alpha =
-            WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-                uint8_t*, alpha,
-                (size_t)width*(io->crop_bottom - io->crop_top));
-        if (!WebPDequantizeLevels(bounded_alpha, io->crop_right - io->crop_left,
+        if (!WebPDequantizeLevels(alpha, io->crop_right - io->crop_left,
                                   io->crop_bottom - io->crop_top, width,
                                   dec->alpha_dithering)) {
           // Dimensions and strength are checked upstream: only the scratch

@@ -278,26 +278,25 @@ int VP8LBuildHuffmanTable(HuffmanTables* const root_table, int root_bits,
   if (total_size == 0 || root_table == NULL) return total_size;
 
   if (!VP8LHuffmanTablesEnsureCapacity(total_size, root_table)) return -1;
-  if (code_lengths_size <= SORTED_SIZE_CUTOFF) {
-    // use local stack-allocated array.
-    uint16_t sorted[SORTED_SIZE_CUTOFF];
-    BuildHuffmanTable(
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-            HuffmanCode*, root_table->curr_segment->curr_table,
-            total_size * sizeof(*root_table->curr_segment->curr_table)),
-        root_bits, code_lengths, code_lengths_size, sorted);
-  } else {  // rare case. Use heap allocation.
-    uint16_t* const sorted =
-        (uint16_t*)WebPSafeMalloc(code_lengths_size, sizeof(*sorted));
-    if (sorted == NULL) return -1;
-    BuildHuffmanTable(
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-            HuffmanCode*, root_table->curr_segment->curr_table,
-            total_size * sizeof(*root_table->curr_segment->curr_table)),
-        root_bits, code_lengths, code_lengths_size,
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-            uint16_t*, sorted, (size_t)code_lengths_size * sizeof(*sorted)));
-    WebPSafeFree(sorted);
+  {
+    // This is 'curr_table', derived from 'start' to get the bounds of the
+    // segment. Traps under -fbounds-safety if the table does not fit in it.
+    const HuffmanTablesSegment* const segment = root_table->curr_segment;
+    HuffmanCode* WEBP_COUNTED_BY(total_size) const table =
+        segment->start + (segment->curr_table - segment->start);
+    if (code_lengths_size <= SORTED_SIZE_CUTOFF) {
+      // use local stack-allocated array.
+      uint16_t sorted[SORTED_SIZE_CUTOFF];
+      BuildHuffmanTable(table, root_bits, code_lengths, code_lengths_size,
+                        sorted);
+    } else {  // rare case. Use heap allocation.
+      uint16_t* WEBP_BIDI_INDEXABLE const sorted =
+          (uint16_t*)WebPSafeMalloc(code_lengths_size, sizeof(*sorted));
+      if (sorted == NULL) return -1;
+      BuildHuffmanTable(table, root_bits, code_lengths, code_lengths_size,
+                        sorted);
+      WebPSafeFree(sorted);
+    }
   }
   return total_size;
 }

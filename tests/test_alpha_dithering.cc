@@ -16,6 +16,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "gtest/gtest.h"
 #include "src/webp/decode.h"
+#include "src/webp/encode.h"
 
 //-----------------------------------------------------------------------------
 
@@ -52,6 +53,47 @@ TEST(TestAlphaDithering, TestHeapBufferOverflow) {
             VP8_STATUS_OK);
 
   WebPIDelete(idec);
+}
+
+// The filtered area starts at 'crop_left' in the alpha plane: its last row ends
+// before a full stride.
+TEST(TestAlphaDithering, TestCropLeft) {
+  constexpr int kSize = 40;
+  WebPConfig enc_config;
+  ASSERT_TRUE(WebPConfigInit(&enc_config));
+  enc_config.exact = 1;
+  WebPPicture pic;
+  ASSERT_TRUE(WebPPictureInit(&pic));
+  WebPMemoryWriter writer;
+  WebPMemoryWriterInit(&writer);
+  const auto enc_cleaner = absl::MakeCleanup([&pic, &writer]() {
+    WebPPictureFree(&pic);
+    WebPMemoryWriterClear(&writer);
+  });
+  pic.use_argb = 1;
+  pic.width = kSize;
+  pic.height = kSize;
+  pic.writer = WebPMemoryWrite;
+  pic.custom_ptr = &writer;
+  ASSERT_TRUE(WebPPictureAlloc(&pic));
+  for (int y = 0; y < kSize; ++y) {
+    for (int x = 0; x < kSize; ++x) {
+      const uint32_t alpha = ((x + y) / 8) * 20;
+      pic.argb[y * pic.argb_stride + x] = (alpha << 24) | 0x406080u;
+    }
+  }
+  ASSERT_TRUE(WebPEncode(&enc_config, &pic));
+
+  WebPDecoderConfig config;
+  ASSERT_TRUE(WebPInitDecoderConfig(&config));
+  config.options.alpha_dithering_strength = 100;
+  config.options.use_cropping = 1;
+  config.options.crop_left = 18;
+  config.options.crop_top = 6;
+  config.options.crop_width = 22;
+  config.options.crop_height = kSize - 6;
+  EXPECT_EQ(WebPDecode(writer.mem, writer.size, &config), VP8_STATUS_OK);
+  WebPFreeDecBuffer(&config.output);
 }
 
 }  // namespace

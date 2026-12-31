@@ -25,12 +25,13 @@ extern "C" {
 
 // Apply post-processing to input 'data' of size 'width'x'height' assuming that
 // the source was quantized to a reduced number of levels. 'stride' is in bytes.
+// Only the first 'width' bytes of the last row are accessed.
 // Strength is in [0..100] and controls the amount of dithering applied.
 // Returns false in case of error (data is NULL, invalid parameters,
 // malloc failure, ...).
 WEBP_NODISCARD int WebPDequantizeLevels(
-    uint8_t* WEBP_SIZED_BY((size_t)stride* height) const data, int width,
-    int height, int stride, int strength);
+    uint8_t* WEBP_SIZED_BY((size_t)stride*(height - 1) + width) const data,
+    int width, int height, int stride, int strength);
 
 #ifdef __cplusplus
 }  // extern "C"

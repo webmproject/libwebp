@@ -277,18 +277,24 @@ static int AccumulateHCode(HuffmanCode hcode, int shift,
 static int BuildPackedTable(HTreeGroup* const htree_group,
                             HuffmanTables* const huffman_tables) {
   uint32_t code;
+  HuffmanTablesSegment* segment;
+  HuffmanCode32* WEBP_BIDI_INDEXABLE packed_table;
   const int total_size = HUFFMAN_PACKED_TABLE_SIZE *
                          sizeof(*htree_group->packed_table) /
                          sizeof(*huffman_tables->curr_segment->curr_table);
   if (!VP8LHuffmanTablesEnsureCapacity(total_size, huffman_tables)) {
     return 0;
   }
-  htree_group->packed_table =
-      (HuffmanCode32*)huffman_tables->curr_segment->curr_table;
-  huffman_tables->curr_segment->curr_table += total_size;
+  // This is 'curr_table', derived from 'start' to get the bounds of the
+  // segment.
+  segment = huffman_tables->curr_segment;
+  packed_table =
+      (HuffmanCode32*)(segment->start + (segment->curr_table - segment->start));
+  htree_group->packed_table = packed_table;
+  segment->curr_table += total_size;
   for (code = 0; code < HUFFMAN_PACKED_TABLE_SIZE; ++code) {
     uint32_t bits = code;
-    HuffmanCode32* const huff = &htree_group->packed_table[bits];
+    HuffmanCode32* WEBP_BIDI_INDEXABLE const huff = &packed_table[bits];
     HuffmanCode hcode =
         htree_group->htrees[GREEN][bits & htree_group->htree_masks[GREEN]];
     if (hcode.value >= NUM_LITERAL_CODES) {

@@ -80,6 +80,8 @@ int WebPRescalerInit(WebPRescaler* const rescaler, int src_width,
     rescaler_t* const WEBP_BIDI_INDEXABLE bounded_work =
         WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(rescaler_t*, work,
                                          (size_t)total_size_bytes);
+    // Number of elements in each row of the work buffer.
+    const size_t num_elements = (size_t)dst_width * num_channels;
 
     rescaler->x_expand = (src_width < dst_width);
     rescaler->y_expand = (src_height < dst_height);
@@ -97,24 +99,15 @@ int WebPRescalerInit(WebPRescaler* const rescaler, int src_width,
       rescaler->dst_width = dst_width;
       rescaler->num_channels = num_channels;
       rescaler->irow = NULL;
-      rescaler->frow = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          rescaler_t*,
-          (uint8_t*)work +
-              (size_t)num_channels * dst_width * sizeof(rescaler_accum_t),
-          (size_t)num_channels * dst_width * sizeof(rescaler_t));
-      rescaler->irow64 = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          rescaler_accum_t*, work,
-          (size_t)num_channels * dst_width * sizeof(rescaler_accum_t));
+      rescaler->frow =
+          (rescaler_t*)((rescaler_accum_t*)bounded_work + num_elements);
+      rescaler->irow64 = (rescaler_accum_t*)bounded_work;
     } else {
       assert(WEBP_IS_ALIGNED(work, rescaler_t));
       rescaler->dst_width = dst_width;
       rescaler->num_channels = num_channels;
-      rescaler->irow = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          rescaler_t*, work,
-          (size_t)num_channels * dst_width * sizeof(rescaler_t));
-      rescaler->frow = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          rescaler_t*, work + num_channels * dst_width,
-          (size_t)num_channels * dst_width * sizeof(rescaler_t));
+      rescaler->irow = bounded_work;
+      rescaler->frow = bounded_work + num_elements;
       rescaler->irow64 = NULL;
     }
     memset(bounded_work, 0, (size_t)total_size_bytes);
@@ -210,11 +203,9 @@ int WebPRescalerImport(WebPRescaler* const rescaler, int num_lines,
   while (total_imported < num_lines &&
          !WebPRescalerHasPendingOutput(rescaler)) {
     if (rescaler->y_expand) {
-      rescaler_t* const tmp = rescaler->irow;
+      rescaler_t* WEBP_BIDI_INDEXABLE const tmp = rescaler->irow;
       rescaler->irow = rescaler->frow;
-      rescaler->frow = WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          rescaler_t*, tmp,
-          (size_t)rescaler->num_channels * rescaler->dst_width * sizeof(*tmp));
+      rescaler->frow = tmp;
       WEBP_SELF_ASSIGN(rescaler->dst_width);
       WEBP_SELF_ASSIGN(rescaler->num_channels);
       WEBP_SELF_ASSIGN(rescaler->irow64);

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/flags/flag.h"
 #include "absl/log/check.h"
@@ -193,6 +194,12 @@ TEST(Filters, QuantizeAndDequantizeLevelsBounds) {
   EXPECT_EQ(1, WebPDequantizeLevels(data, 4, 4, 4, 50));
   for (int i = 0; i < 16; ++i) data[i] = (i % 3) * 100;
   EXPECT_EQ(1, WebPDequantizeLevels(data, 4, 4, 4, 50));
+
+  // The last row only needs 'width' bytes: with a stride of 9, a 5x4 area ends
+  // after 3 * 9 + 5 bytes.
+  std::vector<uint8_t> area(3 * 9 + 5);
+  for (size_t i = 0; i < area.size(); ++i) area[i] = (i % 3) * 100;
+  EXPECT_EQ(1, WebPDequantizeLevels(area.data(), 5, 4, 9, 100));
 
   // QuantizeLevels bounds checks (including negative width/height).
   EXPECT_EQ(0, QuantizeLevels(NULL, 4, 4, 4, NULL));
